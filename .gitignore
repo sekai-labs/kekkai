@@ -27,6 +27,21 @@ go.work.sum
 
 # env file
 .env
+.env.*
+
+# Build & runtime artifacts
+bin/
+data/
+*.jsonl
+*.sock
+config.yaml
+config.json
+
+# AI / editor scratch
+.gemini/
+.agent/
+.claude/
+.cursor/
 
 # Editor/IDE
 # .idea/

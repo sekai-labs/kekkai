@@ -1,0 +1,41 @@
+[Unit]
+Description=kekkai - Hardened API-driven Caddy wrapper
+Documentation=https://github.com/sekai-labs/kekkai
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kekkai
+Group=kekkai
+ExecStart=/usr/local/bin/kekkai serve -config /etc/kekkai/config.yaml
+Restart=on-failure
+RestartSec=3s
+
+# Privilege & capability hardening
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+# Filesystem hardening
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/kekkai
+ReadWritePaths=/var/lib/kekkai
+RuntimeDirectory=kekkai
+RuntimeDirectoryMode=0750
+UMask=0077
+
+# Kernel / network / syscall hardening
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
