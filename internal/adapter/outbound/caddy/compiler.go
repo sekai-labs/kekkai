@@ -9,11 +9,19 @@ import (
 	"github.com/sekai-labs/kekkai/internal/core/domain"
 )
 
+type ACMEOptions struct {
+	Provider            string
+	Email               string
+	CloudflareAPIToken  string
+	CloudflareZoneToken string
+}
+
 type Options struct {
 	HTTPPort      int
 	HTTPSPort     int
 	EnableMetrics bool
 	RuntimeID     string
+	ACME          ACMEOptions
 }
 
 type Compiler struct {
@@ -41,6 +49,39 @@ type adminConfig struct {
 
 type appsConfig struct {
 	HTTP *httpApp `json:"http"`
+	TLS  *tlsApp  `json:"tls,omitempty"`
+}
+
+type tlsApp struct {
+	Automation *tlsAutomation `json:"automation,omitempty"`
+}
+
+type tlsAutomation struct {
+	Policies []tlsPolicy `json:"policies,omitempty"`
+}
+
+type tlsPolicy struct {
+	Issuers []tlsIssuer `json:"issuers,omitempty"`
+}
+
+type tlsIssuer struct {
+	Module     string         `json:"module"`
+	Email      string         `json:"email,omitempty"`
+	Challenges *tlsChallenges `json:"challenges,omitempty"`
+}
+
+type tlsChallenges struct {
+	DNS *tlsDNSChallenge `json:"dns,omitempty"`
+}
+
+type tlsDNSChallenge struct {
+	Provider *cloudflareDNSProvider `json:"provider,omitempty"`
+}
+
+type cloudflareDNSProvider struct {
+	Name      string `json:"name"`
+	APIToken  string `json:"api_token"`
+	ZoneToken string `json:"zone_token,omitempty"`
 }
 
 type httpApp struct {
@@ -195,6 +236,33 @@ func (c *Compiler) Compile(st domain.State) ([]byte, string, error) {
 		}
 	}
 
+	var tlsCfg *tlsApp
+	if c.opts.ACME.Provider == "cloudflare" && len(httpsRoutes) > 0 {
+		tlsCfg = &tlsApp{
+			Automation: &tlsAutomation{
+				Policies: []tlsPolicy{
+					{
+						Issuers: []tlsIssuer{
+							{
+								Module: "acme",
+								Email:  c.opts.ACME.Email,
+								Challenges: &tlsChallenges{
+									DNS: &tlsDNSChallenge{
+										Provider: &cloudflareDNSProvider{
+											Name:      "cloudflare",
+											APIToken:  c.opts.ACME.CloudflareAPIToken,
+											ZoneToken: c.opts.ACME.CloudflareZoneToken,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
 	cfg := caddyConfig{
 		Admin: &adminConfig{Disabled: true},
 		Apps: &appsConfig{
@@ -202,6 +270,7 @@ func (c *Compiler) Compile(st domain.State) ([]byte, string, error) {
 				Metrics: httpMet,
 				Servers: servers,
 			},
+			TLS: tlsCfg,
 		},
 	}
 

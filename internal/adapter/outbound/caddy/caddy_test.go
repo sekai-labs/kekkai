@@ -242,6 +242,40 @@ func TestCompilerUnsupportedTLS(t *testing.T) {
 	}
 }
 
+func TestCompilerCloudflareACME(t *testing.T) {
+	st := domain.NewEmptyState()
+	st.Sites["cf"] = domain.Site{
+		ID:        "cf",
+		Host:      "app.example.com",
+		Upstreams: []string{"10.0.0.10:8080"},
+		TLS:       domain.TLSAuto,
+	}
+	c := NewCompiler(Options{
+		HTTPPort:  80,
+		HTTPSPort: 443,
+		ACME: ACMEOptions{
+			Provider:           "cloudflare",
+			Email:              "ops@example.com",
+			CloudflareAPIToken: "cf-secret-token",
+		},
+	})
+	raw, _, err := c.Compile(st)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{
+		`"module": "acme"`,
+		`"email": "ops@example.com"`,
+		`"name": "cloudflare"`,
+		`"api_token": "cf-secret-token"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("expected %s in compiled JSON:\n%s", want, s)
+		}
+	}
+}
+
 func BenchmarkCompilerCompile(b *testing.B) {
 	st := domain.NewEmptyState()
 	st.Sites["s1"] = domain.Site{

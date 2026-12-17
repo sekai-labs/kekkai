@@ -170,6 +170,36 @@ func TestConfigNoGoroutineOrMemoryLeak(t *testing.T) {
 	}
 }
 
+func TestACMECloudflareValidation(t *testing.T) {
+	if _, err := LoadWithEnv("", func(k string) string {
+		if k == "KEKKAI_ACME_PROVIDER" {
+			return "cloudflare"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected error when acme.provider=cloudflare without api_token")
+	}
+
+	cfg, err := LoadWithEnv("", func(k string) string {
+		switch k {
+		case "KEKKAI_ACME_PROVIDER":
+			return "cloudflare"
+		case "KEKKAI_ACME_EMAIL":
+			return "ops@example.com"
+		case "KEKKAI_ACME_CLOUDFLARE_API_TOKEN":
+			return "cf-token-123"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.ACME.Provider != "cloudflare" || cfg.ACME.Email != "ops@example.com" || cfg.ACME.Cloudflare.APIToken != "cf-token-123" {
+		t.Fatalf("unexpected ACME config: %+v", cfg.ACME)
+	}
+}
+
 func BenchmarkLoadDefaultsAndValidate(b *testing.B) {
 	getenv := func(string) string { return "" }
 	b.ReportAllocs()

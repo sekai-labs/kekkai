@@ -87,6 +87,17 @@ type RateLimitConfig struct {
 	PerKeyBurst int     `json:"per_key_burst" yaml:"per_key_burst"`
 }
 
+type CloudflareACMEConfig struct {
+	APIToken  string `json:"api_token" yaml:"api_token"`
+	ZoneToken string `json:"zone_token" yaml:"zone_token"`
+}
+
+type ACMEConfig struct {
+	Provider   string               `json:"provider" yaml:"provider"`
+	Email      string               `json:"email" yaml:"email"`
+	Cloudflare CloudflareACMEConfig `json:"cloudflare" yaml:"cloudflare"`
+}
+
 type Config struct {
 	Listen         string               `json:"listen" yaml:"listen"`
 	UnixMode       os.FileMode          `json:"unix_mode" yaml:"unix_mode"`
@@ -95,6 +106,7 @@ type Config struct {
 	HTTPPort       int                  `json:"http_port" yaml:"http_port"`
 	HTTPSPort      int                  `json:"https_port" yaml:"https_port"`
 	TLS            TLSConfig            `json:"tls" yaml:"tls"`
+	ACME           ACMEConfig           `json:"acme" yaml:"acme"`
 	Cookie         CookieConfig         `json:"cookie" yaml:"cookie"`
 	TrafficControl TrafficControlConfig `json:"traffic_control" yaml:"traffic_control"`
 	Health         HealthConfig         `json:"health" yaml:"health"`
@@ -260,6 +272,18 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	}
 	if v := getenv("KEKKAI_TLS_CLIENT_CA_FILE"); v != "" {
 		cfg.TLS.ClientCAFile = v
+	}
+	if v := getenv("KEKKAI_ACME_PROVIDER"); v != "" {
+		cfg.ACME.Provider = v
+	}
+	if v := getenv("KEKKAI_ACME_EMAIL"); v != "" {
+		cfg.ACME.Email = v
+	}
+	if v := getenv("KEKKAI_ACME_CLOUDFLARE_API_TOKEN"); v != "" {
+		cfg.ACME.Cloudflare.APIToken = v
+	}
+	if v := getenv("KEKKAI_ACME_CLOUDFLARE_ZONE_TOKEN"); v != "" {
+		cfg.ACME.Cloudflare.ZoneToken = v
 	}
 	if v := getenv("KEKKAI_COOKIE_SECRET"); v != "" {
 		cfg.Cookie.Secret = v
@@ -433,6 +457,17 @@ func Validate(cfg *Config) error {
 	}
 	if cfg.TLS.ClientCAFile != "" && cfg.TLS.CertFile == "" {
 		return errors.New("tls.client_ca_file requires tls.cert_file and tls.key_file")
+	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.ACME.Provider)) {
+	case "", "default":
+	case "cloudflare":
+		cfg.ACME.Provider = "cloudflare"
+		if cfg.ACME.Cloudflare.APIToken == "" {
+			return errors.New("acme.cloudflare.api_token must not be empty when acme.provider is cloudflare")
+		}
+	default:
+		return fmt.Errorf("acme.provider must be \"default\" or \"cloudflare\", got %q", cfg.ACME.Provider)
 	}
 
 	if cfg.Cookie.CookieName == "" {

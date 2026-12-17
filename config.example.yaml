@@ -13,6 +13,15 @@ https_port: 443
 #   key_file: "/etc/kekkai/tls/server.key"
 #   client_ca_file: "/etc/kekkai/tls/client-ca.crt"
 
+# ACME certificate issuer for Caddy sites with tls: "auto".
+# provider: "default" (Let's Encrypt / ZeroSSL HTTP-01 & TLS-ALPN-01) or "cloudflare" (DNS-01).
+acme:
+  provider: "default"
+  email: ""
+  cloudflare:
+    api_token: ""
+    zone_token: ""
+
 # Signed cookie verification (HMAC-SHA256). Secret can also be set via KEKKAI_COOKIE_SECRET.
 cookie:
   secret: ""

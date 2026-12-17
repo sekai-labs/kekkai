@@ -246,6 +246,12 @@ func runServe(cfgPath string, stdout io.Writer) error {
 		HTTPPort:      cfg.HTTPPort,
 		HTTPSPort:     cfg.HTTPSPort,
 		EnableMetrics: cfg.Metrics.Enabled && cfg.Metrics.CaddyMetrics,
+		ACME: caddy.ACMEOptions{
+			Provider:            cfg.ACME.Provider,
+			Email:               cfg.ACME.Email,
+			CloudflareAPIToken:  cfg.ACME.Cloudflare.APIToken,
+			CloudflareZoneToken: cfg.ACME.Cloudflare.ZoneToken,
+		},
 	})
 	loader := caddy.NewLoader()
 
