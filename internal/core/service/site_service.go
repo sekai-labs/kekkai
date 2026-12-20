@@ -114,6 +114,59 @@ func (s *SiteService) DeleteSite(ctx context.Context, actor, id string) (string,
 	return s.applyLocked(actor, "site.delete", id, prev, next)
 }
 
+func (s *SiteService) ListStreams() []domain.Stream {
+	return s.repo.Current().SortedStreams()
+}
+
+func (s *SiteService) GetStream(id string) (domain.Stream, error) {
+	st := s.repo.Current()
+	stream, ok := st.Streams[id]
+	if !ok {
+		return domain.Stream{}, domain.ErrNotFound
+	}
+	return stream.Clone(), nil
+}
+
+func (s *SiteService) PutStream(ctx context.Context, actor string, stream domain.Stream) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if stream.ID == "" {
+		return "", fmt.Errorf("%w: stream id must not be empty", domain.ErrBadRequest)
+	}
+	if stream.Source == "" {
+		stream.Source = domain.SourceAPI
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prev := s.repo.Current()
+	next := prev.Clone()
+	if next.Streams == nil {
+		next.Streams = make(map[string]domain.Stream)
+	}
+	next.Streams[stream.ID] = stream.Clone()
+	return s.applyLocked(actor, "stream.put", stream.ID, prev, next)
+}
+
+func (s *SiteService) DeleteStream(ctx context.Context, actor, id string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prev := s.repo.Current()
+	if _, ok := prev.Streams[id]; !ok {
+		return "", domain.ErrNotFound
+	}
+	next := prev.Clone()
+	delete(next.Streams, id)
+	return s.applyLocked(actor, "stream.delete", id, prev, next)
+}
+
 func (s *SiteService) ApplySites(ctx context.Context, actor string, sites []domain.Site) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -128,6 +181,10 @@ func (s *SiteService) ApplySites(ctx context.Context, actor string, sites []doma
 		next = prev.Clone()
 	} else {
 		next = domain.NewEmptyState()
+		next.Version = prev.Version
+		for id, st := range prev.Streams {
+			next.Streams[id] = st.Clone()
+		}
 		for _, site := range sites {
 			if site.ID == "" {
 				return "", fmt.Errorf("%w: site id must not be empty", domain.ErrBadRequest)
@@ -158,6 +215,9 @@ func (s *SiteService) ReconcileDiscovered(ctx context.Context, source domain.Sit
 	prev := s.repo.Current()
 	next := domain.NewEmptyState()
 	next.Version = prev.Version
+	for id, st := range prev.Streams {
+		next.Streams[id] = st.Clone()
+	}
 
 	for id, existing := range prev.Sites {
 		if existing.EffectiveSource() != source {

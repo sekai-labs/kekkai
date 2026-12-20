@@ -20,6 +20,7 @@ import (
 type mockSiteService struct {
 	mu         sync.Mutex
 	sites      map[string]domain.Site
+	streams    map[string]domain.Stream
 	putErr     error
 	deleteErr  error
 	applyErr   error
@@ -28,7 +29,8 @@ type mockSiteService struct {
 
 func newMockSiteService() *mockSiteService {
 	return &mockSiteService{
-		sites: make(map[string]domain.Site),
+		sites:   make(map[string]domain.Site),
+		streams: make(map[string]domain.Stream),
 		review: domain.ResourceReview{
 			Status:        "ok",
 			ActiveSites:   1,
@@ -84,6 +86,40 @@ func (m *mockSiteService) DeleteSite(_ context.Context, _, id string) (string, e
 	}
 	delete(m.sites, id)
 	return "hash-del-" + id, nil
+}
+
+func (m *mockSiteService) ListStreams() []domain.Stream {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := domain.State{Version: 1, Streams: m.streams}
+	return st.SortedStreams()
+}
+
+func (m *mockSiteService) GetStream(id string) (domain.Stream, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.streams[id]
+	if !ok {
+		return domain.Stream{}, domain.ErrNotFound
+	}
+	return s.Clone(), nil
+}
+
+func (m *mockSiteService) PutStream(_ context.Context, _ string, stream domain.Stream) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.streams[stream.ID] = stream.Clone()
+	return "hash-stream-" + stream.ID, nil
+}
+
+func (m *mockSiteService) DeleteStream(_ context.Context, _, id string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.streams[id]; !ok {
+		return "", domain.ErrNotFound
+	}
+	delete(m.streams, id)
+	return "hash-del-stream-" + id, nil
 }
 
 func (m *mockSiteService) ApplySites(_ context.Context, _ string, sites []domain.Site) (string, error) {
@@ -352,6 +388,164 @@ func TestServerGoroutineAndMemoryLeak(t *testing.T) {
 	}
 	if mAfter.HeapAlloc > mBefore.HeapAlloc+8<<20 {
 		t.Fatalf("heap growth: before=%d after=%d", mBefore.HeapAlloc, mAfter.HeapAlloc)
+	}
+}
+
+func TestPathPrefixAndHTMXUI(t *testing.T) {
+	sites := newMockSiteService()
+	keys := newMockKeyRepo()
+	keys.addKey("read-tok", "reader", []domain.Scope{domain.ScopeRead}, false, false)
+	keys.addKey("write-tok", "writer", []domain.Scope{domain.ScopeWrite}, false, false)
+
+	// Invalid prefix is rejected.
+	if _, err := NewServer(Config{Sites: sites, Keys: keys, PathPrefix: "no-slash"}); err == nil {
+		t.Fatal("expected error for invalid path prefix")
+	}
+
+	// UI disabled returns 404.
+	srvNoUI, err := NewServer(Config{
+		Sites:      sites,
+		Keys:       keys,
+		PathPrefix: "/kekkai",
+		UIEnabled:  false,
+		RateLimits: RateLimitConfig{PerIPRPS: 1000, PerIPBurst: 1000, PerKeyRPS: 1000, PerKeyBurst: 1000},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(no UI): %v", err)
+	}
+	if res := doReq(t, srvNoUI, http.MethodGet, "/kekkai/healthz", "", ""); res.Code != http.StatusOK {
+		t.Fatalf("GET /kekkai/healthz = %d", res.Code)
+	}
+	if res := doReq(t, srvNoUI, http.MethodGet, "/healthz", "", ""); res.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 at root /healthz with prefix, got %d", res.Code)
+	}
+	if res := doReq(t, srvNoUI, http.MethodGet, "/kekkai-other/healthz", "", ""); res.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for boundary mismatch, got %d", res.Code)
+	}
+	if res := doReq(t, srvNoUI, http.MethodGet, "/kekkai/ui/", "", ""); res.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for /kekkai/ui/ when UI disabled, got %d", res.Code)
+	}
+
+	// UI enabled under /kekkai.
+	srv, err := NewServer(Config{
+		Sites:      sites,
+		Keys:       keys,
+		PathPrefix: "/kekkai/",
+		UIEnabled:  true,
+		RateLimits: RateLimitConfig{PerIPRPS: 1000, PerIPBurst: 1000, PerKeyRPS: 1000, PerKeyBurst: 1000},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(UI): %v", err)
+	}
+
+	// Redirects.
+	for _, p := range []string{"/kekkai", "/kekkai/", "/kekkai/ui"} {
+		res := doReq(t, srv, http.MethodGet, p, "", "")
+		if res.Code != http.StatusFound || res.Header().Get("Location") != "/kekkai/ui/" {
+			t.Fatalf("GET %s = %d Location=%q", p, res.Code, res.Header().Get("Location"))
+		}
+	}
+
+	// Assets served locally.
+	jsRes := doReq(t, srv, http.MethodGet, "/kekkai/ui/assets/htmx.min.js", "", "")
+	if jsRes.Code != http.StatusOK || !strings.Contains(jsRes.Header().Get("Content-Type"), "javascript") || jsRes.Body.Len() < 1000 {
+		t.Fatalf("htmx.min.js unexpected response: code=%d ct=%q len=%d", jsRes.Code, jsRes.Header().Get("Content-Type"), jsRes.Body.Len())
+	}
+	cssRes := doReq(t, srv, http.MethodGet, "/kekkai/ui/assets/style.css", "", "")
+	if cssRes.Code != http.StatusOK || !strings.Contains(cssRes.Header().Get("Content-Type"), "text/css") {
+		t.Fatalf("style.css unexpected response: code=%d ct=%q", cssRes.Code, cssRes.Header().Get("Content-Type"))
+	}
+
+	// Unauthenticated partial returns HX-Redirect on HTMX request.
+	hxReq := httptest.NewRequest(http.MethodGet, "/kekkai/ui/partials/sites", nil)
+	hxReq.RemoteAddr = "127.0.0.1:54321"
+	hxReq.Header.Set("HX-Request", "true")
+	hxW := httptest.NewRecorder()
+	srv.ServeHTTP(hxW, hxReq)
+	if hxW.Code != http.StatusUnauthorized || hxW.Header().Get("HX-Redirect") != "/kekkai/ui/login" {
+		t.Fatalf("expected 401 + HX-Redirect, got %d %q", hxW.Code, hxW.Header().Get("HX-Redirect"))
+	}
+
+	// Invalid login.
+	badLogin := httptest.NewRequest(http.MethodPost, "/kekkai/ui/login", strings.NewReader("api_key=nope"))
+	badLogin.RemoteAddr = "127.0.0.1:54321"
+	badLogin.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badW := httptest.NewRecorder()
+	srv.ServeHTTP(badW, badLogin)
+	if badW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad login, got %d", badW.Code)
+	}
+
+	// Helper to login and get cookie.
+	login := func(tok string) *http.Cookie {
+		req := httptest.NewRequest(http.MethodPost, "/kekkai/ui/login", strings.NewReader("api_key="+tok))
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusFound {
+			t.Fatalf("login(%s) = %d", tok, w.Code)
+		}
+		cs := w.Result().Cookies()
+		if len(cs) != 1 || !cs[0].HttpOnly || cs[0].SameSite != http.SameSiteStrictMode || cs[0].Path != "/kekkai/ui" {
+			t.Fatalf("unexpected cookie: %+v", cs)
+		}
+		return cs[0]
+	}
+
+	// Read-only key cannot mutate.
+	readCookie := login("read-tok")
+	readPost := httptest.NewRequest(http.MethodPost, "/kekkai/ui/sites", strings.NewReader("id=s1&host=a.com&upstreams=10.0.0.1:80&tls=off"))
+	readPost.RemoteAddr = "127.0.0.1:54321"
+	readPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	readPost.AddCookie(readCookie)
+	readW := httptest.NewRecorder()
+	srv.ServeHTTP(readW, readPost)
+	if readW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for read-only UI POST, got %d", readW.Code)
+	}
+
+	// Write key can view, save site, save stream, apply, delete, and logout.
+	writeCookie := login("write-tok")
+	doUI := func(method, path, body string) *httptest.ResponseRecorder {
+		var r *http.Request
+		if body != "" {
+			r = httptest.NewRequest(method, path, strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		} else {
+			r = httptest.NewRequest(method, path, nil)
+		}
+		r.RemoteAddr = "127.0.0.1:54321"
+		r.AddCookie(writeCookie)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+
+	idx := doUI(http.MethodGet, "/kekkai/ui/", "")
+	if idx.Code != http.StatusOK || !strings.Contains(idx.Body.String(), "/kekkai/ui/assets/htmx.min.js") {
+		t.Fatalf("GET /kekkai/ui/ unexpected: %d", idx.Code)
+	}
+	if res := doUI(http.MethodPost, "/kekkai/ui/sites", "id=app1&host=app1.example.com&protocol=http&upstreams=10.0.0.10:8080&tls=auto"); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "app1.example.com") {
+		t.Fatalf("POST site failed: %d %s", res.Code, res.Body.String())
+	}
+	if res := doUI(http.MethodPost, "/kekkai/ui/streams", "id=pg&protocol=tcp&listen_port=15432&upstreams=10.0.0.20:5432"); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "15432") {
+		t.Fatalf("POST stream failed: %d %s", res.Code, res.Body.String())
+	}
+	if res := doUI(http.MethodPost, "/kekkai/ui/apply", ""); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "re-applied") {
+		t.Fatalf("POST apply failed: %d %s", res.Code, res.Body.String())
+	}
+	if res := doUI(http.MethodDelete, "/kekkai/ui/sites/app1", ""); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "Deleted site") {
+		t.Fatalf("DELETE site failed: %d %s", res.Code, res.Body.String())
+	}
+	if res := doUI(http.MethodDelete, "/kekkai/ui/streams/pg", ""); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "Deleted stream") {
+		t.Fatalf("DELETE stream failed: %d %s", res.Code, res.Body.String())
+	}
+	if res := doUI(http.MethodPost, "/kekkai/ui/logout", ""); res.Code != http.StatusFound {
+		t.Fatalf("POST logout = %d", res.Code)
+	}
+	if res := doUI(http.MethodGet, "/kekkai/ui/partials/sites", ""); res.Code != http.StatusFound {
+		t.Fatalf("expected redirect after logout, got %d", res.Code)
 	}
 }
 

@@ -13,13 +13,25 @@ Report security issues privately to the maintainers with:
 - Minimal reproduction steps or proof-of-concept.
 - Any suggested remediation if known.
 
-## Security Model Summary
+## Threat Model & Mitigations
 
-- Caddy's built-in Admin API is disabled (`{"admin":{"disabled":true}}`) in every generated configuration.
-- The control API binds only to a Unix domain socket or loopback (`127.0.0.1` / `::1`) and optionally enforces mTLS.
-- API keys use 32 random bytes, are displayed once on creation, stored only as SHA-256 hashes, and verified in constant time (`crypto/subtle`).
-- All site mutations pass strict JSON decoding (`DisallowUnknownFields`), 1 MB body limits, policy/SSRF validation, and atomic rollback if `caddy.Load` fails.
+- **Unauthenticated or lateral-movement access to Caddy Admin API:** Caddy's built-in Admin API is disabled (`{"admin":{"disabled":true}}`) in every generated configuration. kekkai's control API binds only to a Unix domain socket or loopback (`127.0.0.1` / `::1`) with bearer API keys and optional mTLS.
+- **Arbitrary Caddy JSON injection / module abuse:** Clients never submit raw Caddy JSON. They manage constrained `Site` and `Stream` models, and kekkai compiles deterministic Caddy JSON server-side.
+- **SSRF via reverse proxy upstreams:** Policy validation blocks loopback, link-local / cloud metadata (`169.254.169.254`, `fe80::/10`), private RFC 1918 / ULA / CGNAT ranges, and `.internal` / `.local` hostnames by default unless explicitly allowed in configuration.
+- **Credential leakage:** API keys are 32 random bytes, displayed once at creation, stored only as SHA-256 hashes, verified via `crypto/subtle.ConstantTimeCompare`, and never written to logs or audit trails.
+- **UI session & browser security:** The opt-in HTMX admin UI serves all assets locally with zero external CDN requests, enforces `Content-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on HTML responses. Sessions use random 32-byte tokens stored only in memory with `HttpOnly`, `SameSite=Strict`, `Secure` (when TLS is enabled), and cookie path scoped to `<path_prefix>/ui`. Raw API keys are not stored in cookies or memory after login, and revoked/expired keys immediately invalidate active sessions.
+- **Path prefix traversal & route confusion:** `path_prefix` must start with `/`, rejects traversal segments (`.`, `..`), empty segments (`//`), backslashes, query/fragment delimiters, and whitespace. Routes are registered directly with exact prefix boundaries so root paths and similarly prefixed paths do not match.
+- **Partial or corrupt state on bad reloads:** `caddy.Load()` runs before `state.json` is committed. If Caddy rejects a configuration, the candidate state is discarded and the previous state remains intact.
+- **Resource exhaustion / DoS:** The control API enforces a 1 MB request body limit, strict JSON decoding (`DisallowUnknownFields` and trailing-data rejection), `http.Server` timeouts, `max_sites` / `max_streams` limits, and per-IP + per-key token-bucket rate limiting.
 
-## Known Upstream Advisories
+## Operational Hardening Recommendations
 
-- `GO-2026-6810`, `GO-2026-6811`, `GO-2026-6812`, `GO-2026-6813` (`github.com/go-jose/go-jose/v3@v3.0.5`, `Fixed in: N/A`): pulled transitively by `caddy/v2/modules/caddytls` -> `smallstep/certificates` -> `go.step.sm/crypto/jose`. kekkai does not expose Caddy's internal PKI/ACME server JWK endpoints in generated configurations; CI filters only these four unfixable upstream IDs while failing on any other vulnerability.
+- Bind the control API to a Unix domain socket with restrictive `unix_mode` (`0660`) or enable mTLS when exposing over loopback TCP.
+- Keep `allow_private_upstreams`, `allow_loopback_upstreams`, `allow_link_local_upstreams`, and `enable_l4` disabled unless required.
+- Enable the HTMX admin UI (`ui.enabled` / `-ui`) only when needed, and place it behind TLS/mTLS or an SSH tunnel rather than exposing it directly to untrusted networks.
+- Run with least privilege using the hardened [deploy/kekkai.service](deploy/kekkai.service) unit or the distroless non-root [Dockerfile](Dockerfile).
+- Rotate API keys regularly using `kekkai key create` and `kekkai key revoke` with explicit `-ttl` values.
+
+## Resolved Upstream Advisories
+
+- `GO-2026-6810`, `GO-2026-6811`, `GO-2026-6812`, `GO-2026-6813` (`github.com/go-jose/go-jose/v3@v3.0.5`): resolved by upgrading `github.com/smallstep/certificates` to `v0.31.0` and `go.step.sm/crypto` to `v0.96.1`, which removed `github.com/go-jose/go-jose/v3` in favor of `github.com/go-jose/go-jose/v4@v4.1.9`. `govulncheck ./...` reports 0 vulnerabilities affecting kekkai.

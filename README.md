@@ -1,92 +1,191 @@
 # kekkai
 
-**kekkai** is a hardened, API-driven wrapper around [Caddy](https://caddyserver.com/) (`github.com/caddyserver/caddy/v2`) compiled into a single Go binary. It embeds Caddy as a library, disables Caddy's built-in Admin API (`{"admin":{"disabled":true}}`), and exposes an authenticated, policy-validated v1 control API as the only way to update Caddy's runtime configuration.
+**kekkai** is a single-binary, API-driven wrapper around [Caddy](https://caddyserver.com/) (`github.com/caddyserver/caddy/v2`). It embeds Caddy as a library with Caddy's Admin API disabled and exposes an authenticated, policy-validated v1 control API, optional Layer 4 streaming (`caddy-l4`), Cloudflare DNS-01 ACME support, Docker/Podman label discovery, Prometheus metrics, and an opt-in lightweight HTMX admin UI.
 
 > **Disclaimer:** kekkai is an unofficial project and is not affiliated with or endorsed by Caddy or Light Code Labs.
 
-## Threat Model
+See [SECURITY.md](SECURITY.md) for the threat model, security architecture, vulnerability reporting, and known upstream advisories.
 
-- **Unauthenticated / lateral-movement access to Caddy Admin API:** Mitigated by disabling Caddy's Admin API completely and binding kekkai's control API to a Unix socket or loopback (`127.0.0.1` / `::1`) with bearer API keys (and optional mTLS).
-- **Arbitrary Caddy JSON injection / module abuse:** Clients never submit raw Caddy JSON. They manage a constrained `Site` model (`id`, `host`, `upstreams`, `tls`, `rate_limit`), and kekkai compiles deterministic Caddy JSON server-side.
-- **SSRF via reverse proxy upstreams:** Policy validation blocks loopback, link-local / cloud metadata (`169.254.169.254`, `fe80::/10`), private RFC 1918 / ULA / CGNAT ranges, and `.internal`/`.local` hostnames by default unless explicitly permitted in config.
-- **Credential leakage:** API keys are 32 random bytes, shown once at creation, stored only as SHA-256 hashes, verified via `crypto/subtle.ConstantTimeCompare`, and never written to logs or audit trails.
-- **Partial/corrupt state on bad reloads:** `caddy.Load()` runs before `state.json` is committed. If Caddy rejects a configuration, the candidate state is discarded and the previous state remains intact.
-- **Resource exhaustion / DoS:** Control API enforces a 1 MB request body limit, strict JSON decoding (`DisallowUnknownFields`), `http.Server` timeouts, `max_sites` limits, and per-IP + per-key token-bucket rate limiting.
+## Features
 
-## Quick Start
+- **Embedded Caddy runtime** with Caddy's Admin API permanently disabled.
+- **Typed v1 Control API** for HTTP/gRPC/gRPCs sites and TCP/UDP/TLS-passthrough L4 streams, with strict schema decoding and atomic rollback on reload failure.
+- **Subroute / Path Prefix support** (`path_prefix`, `KEKKAI_PATH_PREFIX`, or `-path-prefix`).
+- **Opt-in HTMX Admin UI** (`ui.enabled`, `KEKKAI_UI_ENABLED`, or `-ui`) embedded directly in the binary with zero external CDN dependencies.
+- **Traffic controls:** signed cookie gating (`cookie_gate`), rate limiting (`per_ip`, `per_ip_subnet`, `per_header`, `per_cookie`, `global`, `adaptive`), and circuit breaking backed by `local` or `redis`.
+- **Automatic discovery:** opt-in Traefik-style Docker/Podman label discovery (`kekkai.*`) that does not overwrite API-managed resources.
+- **Observability:** live resource health endpoint (`GET /v1/system`), structured JSON logs, JSONL audit trail, and opt-in Prometheus metrics.
 
-1. **Build the binary:**
+## Installation
+
+### Build from source
+
+Requires Go 1.26+.
 
 ```bash
 make build
+# Output: ./bin/kekkai
 ```
 
-2. **Create a config file** (YAML or JSON; see [config.example.yaml](config.example.yaml)):
+### Container image
+
+```bash
+docker build -t kekkai:local .
+docker run --rm \
+  -p 80:80 -p 443:443 \
+  -v $(pwd)/config.yaml:/etc/kekkai/config.yaml:ro \
+  -v kekkai-data:/var/lib/kekkai \
+  kekkai:local
+```
+
+### systemd
+
+A hardened unit file is provided at [deploy/kekkai.service](deploy/kekkai.service). It runs as an unprivileged `kekkai` user with `CAP_NET_BIND_SERVICE` and strict filesystem/kernel sandboxing.
+
+## Quick Start
+
+1. **Create a configuration file** (YAML or JSON; see [config.example.yaml](config.example.yaml)):
 
 ```yaml
 listen: "127.0.0.1:9443"
-data_dir: "./data"
-http_port: 8080
-https_port: 8443
+path_prefix: ""
+data_dir: "/var/lib/kekkai"
+http_port: 80
+https_port: 443
+
+ui:
+  enabled: false
+
 policy:
-  allow_private_upstreams: true
+  allow_private_upstreams: false
 ```
 
-3. **Create an API key:**
+2. **Create an API key:**
 
 ```bash
-./bin/kekkai key create -config config.yaml -name admin-cli -scopes admin -ttl 720h
-# Copy the kk_... key printed once to stdout
+./bin/kekkai key create -config config.yaml -name admin -scopes admin -ttl 720h
 ```
 
-4. **Start kekkai:**
+Store the printed `kk_...` key securely—it is shown only once.
+
+3. **Start kekkai:**
 
 ```bash
 ./bin/kekkai serve -config config.yaml
 ```
 
-5. **Manage sites with `curl`:**
+4. **Verify health:**
+
+```bash
+curl -s http://127.0.0.1:9443/healthz
+```
+
+## CLI Reference
+
+```text
+kekkai serve [-config path] [-path-prefix /prefix] [-ui]
+kekkai key create [-config path] -name <name> [-scopes read,write,admin] [-ttl 720h]
+kekkai key list   [-config path]
+kekkai key revoke [-config path] -name <name>
+```
+
+| Flag | Description |
+|------|-------------|
+| `-config` | Path to YAML or JSON config file. Optional if configuring via defaults and `KEKKAI_*` environment variables. |
+| `-path-prefix` | Mount the control API and UI under a subroute (e.g. `/kekkai`). Overrides `path_prefix` / `KEKKAI_PATH_PREFIX`. |
+| `-ui` | Enable the embedded HTMX admin UI at `<path_prefix>/ui/`. Overrides `ui.enabled` / `KEKKAI_UI_ENABLED`. |
+
+## Configuration
+
+Every field in [config.example.yaml](config.example.yaml) can be overridden with a `KEKKAI_*` environment variable. Unknown YAML/JSON fields are rejected at startup.
+
+### Key environment variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `KEKKAI_LISTEN` | `127.0.0.1:9443` | Loopback TCP (`127.0.0.1`/`::1`) or `unix:///path` listener for the control API. |
+| `KEKKAI_PATH_PREFIX` | `""` | Optional subroute prefix (e.g. `/kekkai`). Must start with `/`. |
+| `KEKKAI_UI_ENABLED` | `false` | Enable the embedded HTMX admin UI at `<path_prefix>/ui/`. |
+| `KEKKAI_DATA_DIR` | `./data` | Directory for `state.json`, `keys.json`, and default `audit.jsonl`. |
+| `KEKKAI_HTTP_PORT` | `80` | Caddy HTTP listener port. |
+| `KEKKAI_HTTPS_PORT` | `443` | Caddy HTTPS listener port. |
+| `KEKKAI_TLS_CERT_FILE` | `""` | Control API server TLS certificate. |
+| `KEKKAI_TLS_KEY_FILE` | `""` | Control API server TLS private key. |
+| `KEKKAI_TLS_CLIENT_CA_FILE` | `""` | Optional client CA bundle to require mTLS on the control API. |
+| `KEKKAI_ACME_PROVIDER` | `default` | `default` or `cloudflare` (DNS-01). |
+| `KEKKAI_ACME_EMAIL` | `""` | ACME account email. |
+| `KEKKAI_ACME_CLOUDFLARE_API_TOKEN` | `""` | Cloudflare API token (required when `acme.provider: cloudflare`). |
+| `KEKKAI_COOKIE_SECRET` | `""` | HMAC-SHA256 secret for `cookie_gate` and `per_cookie` traffic keys. |
+| `KEKKAI_TRAFFIC_BACKEND` | `local` | Traffic control store: `local` or `redis`. |
+| `KEKKAI_REDIS_ADDR` | `""` | Redis address when `traffic_control.backend: redis`. |
+| `KEKKAI_REDIS_PASSWORD` | `""` | Redis password. |
+| `KEKKAI_DISCOVERY_DOCKER_ENABLED` | `false` | Enable Docker/Podman label discovery. |
+| `KEKKAI_METRICS_ENABLED` | `false` | Enable the Prometheus metrics listener. |
+| `KEKKAI_METRICS_LISTEN` | `127.0.0.1:9100` | Dedicated loopback or Unix socket listener for metrics. |
+| `KEKKAI_METRICS_PATH` | `/metrics` | HTTP path for the Prometheus scrape endpoint. |
+
+## Path Prefix & Admin UI
+
+To expose the API under a subroute and enable the lightweight HTMX dashboard:
+
+```bash
+KEKKAI_PATH_PREFIX=/kekkai KEKKAI_UI_ENABLED=true ./bin/kekkai serve -config config.yaml
+# or
+./bin/kekkai serve -config config.yaml -path-prefix /kekkai -ui
+```
+
+- All API endpoints are mounted strictly under `<path_prefix>` (e.g. `/kekkai/healthz`, `/kekkai/v1/sites`).
+- When UI mode is enabled, the dashboard is served at `<path_prefix>/ui/`.
+- Visiting `<path_prefix>`, `<path_prefix>/`, or `<path_prefix>/ui` redirects to `<path_prefix>/ui/`.
+- The UI supports API key sign-in/out, live system health polling, site management, L4 stream management, and config re-apply. Actions are gated by the key's `read`/`write` scopes.
+
+## Control API Endpoints
+
+All endpoints below are relative to `<path_prefix>` (empty by default) and require `Authorization: Bearer <key>` except `/healthz`.
+
+| Method | Path | Scope | Description |
+|--------|------|-------|-------------|
+| `GET` | `/healthz` | None | Liveness probe. |
+| `GET` | `/v1/sites` | `read` | List configured HTTP/gRPC sites. |
+| `GET` | `/v1/sites/{id}` | `read` | Get a single site. |
+| `PUT` | `/v1/sites/{id}` | `write` | Create or update a site. |
+| `DELETE` | `/v1/sites/{id}` | `write` | Delete a site. |
+| `GET` | `/v1/streams` | `read` | List configured L4 streams. |
+| `GET` | `/v1/streams/{id}` | `read` | Get a single L4 stream. |
+| `PUT` | `/v1/streams/{id}` | `write` | Create or update an L4 stream. |
+| `DELETE` | `/v1/streams/{id}` | `write` | Delete an L4 stream. |
+| `POST` | `/v1/apply` | `write` | Atomically apply a full site set or re-apply current state. |
+| `GET` | `/v1/system` | `read` | Live cgroup/host CPU & RAM, process RSS/heap, active counts, and warnings. |
+
+### Example
 
 ```bash
 export KEKKAI_KEY="kk_..."
 
-# Health check (unauthenticated)
-curl -s http://127.0.0.1:9443/healthz
-
-# Create or update a site
 curl -s -X PUT http://127.0.0.1:9443/v1/sites/app1 \
   -H "Authorization: Bearer $KEKKAI_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "host": "app1.example.com",
-    "upstreams": ["10.0.0.10:8080"],
-    "tls": "off"
+    "protocol": "http",
+    "upstreams": ["203.0.113.10:8080"],
+    "tls": "auto"
   }'
 
-# List sites
 curl -s http://127.0.0.1:9443/v1/sites \
   -H "Authorization: Bearer $KEKKAI_KEY"
 
-# Re-apply current state
 curl -s -X POST http://127.0.0.1:9443/v1/apply \
   -H "Authorization: Bearer $KEKKAI_KEY"
-
-# Delete a site
-curl -s -X DELETE http://127.0.0.1:9443/v1/sites/app1 \
-  -H "Authorization: Bearer $KEKKAI_KEY"
 ```
 
-## Key Management
+## Docker Label Discovery
 
-```bash
-kekkai key create -config config.yaml -name ci -scopes read,write -ttl 168h
-kekkai key list   -config config.yaml
-kekkai key revoke -config config.yaml -name ci
-```
+When `discovery.docker.enabled: true`, kekkai watches container events on the configured socket and maps `kekkai.*` labels (`kekkai.enable`, `kekkai.host`, `kekkai.port`, `kekkai.tls`, `kekkai.ratelimit.*`, `kekkai.circuitbreaker.*`, `kekkai.cookie.*`) into managed routes without overwriting API-managed sites.
 
-## Prometheus Metrics (Opt-in)
+## Observability
 
-Metrics are disabled by default (`metrics.enabled: false`). To enable them on a dedicated loopback or Unix socket listener:
+Metrics are disabled by default. Enable them on a dedicated listener distinct from the control API:
 
 ```yaml
 metrics:
@@ -96,11 +195,17 @@ metrics:
   caddy_metrics: true
 ```
 
-## Traffic Control, Signed Cookies, Docker Discovery & Env Config
+Audit events (authentication failures, site/stream mutations, UI logins) are written as JSON lines to `audit_log` (`<data_dir>/audit.jsonl` by default).
 
-- **Signed cookies (`cookie_gate` & `per_cookie`):** Configure `cookie.secret` (or `KEKKAI_COOKIE_SECRET`) to enable HMAC-SHA256 cookie gating or `per_cookie` rate-limit/circuit-breaker bucketing.
-- **Rate limiting (`rate_limit`):** Supports `per_ip`, `per_ip_subnet`, `per_header`, `per_cookie`, `global`, and `adaptive` (CPU/memory/in-flight scaling) backed by `local` or `redis`.
-- **Circuit breaker (`circuit_breaker`):** Tracks configured error status codes (`500`, `401`, etc.) per client key and blocks tripped clients for `block_duration`.
-- **Live resource review (`GET /v1/system`):** Reports live cgroup/host CPU & RAM, process RSS/heap, active keys/sites, and assumption warnings.
-- **Docker label discovery (`discovery.docker.enabled: true`):** Watches container events and maps `kekkai.*` labels (`kekkai.enable`, `kekkai.host`, `kekkai.port`, `kekkai.tls`, `kekkai.ratelimit.*`, `kekkai.circuitbreaker.*`, `kekkai.cookie.*`) without overwriting API-managed sites.
-- **Environment variables:** Every config field can be set or overridden via `KEKKAI_*` environment variables (e.g. `KEKKAI_CONFIG`, `KEKKAI_LISTEN`, `KEKKAI_COOKIE_SECRET`, `KEKKAI_TRAFFIC_BACKEND`, `KEKKAI_TRAFFIC_REDIS_PASSWORD`).
+## Development
+
+```bash
+make test   # go test -race -v ./...
+make lint   # go vet ./... && staticcheck ./...
+make vuln   # govulncheck ./...
+make build  # CGO_ENABLED=0 go build -trimpath -o bin/kekkai ./cmd/kekkai
+```
+
+## License
+
+See [LICENSE](LICENSE).

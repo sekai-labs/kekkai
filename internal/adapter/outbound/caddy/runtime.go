@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	caddyv2 "github.com/caddyserver/caddy/v2"
+	prom "github.com/prometheus/client_golang/prometheus"
 	"github.com/sekai-labs/kekkai/internal/core/domain"
 )
 
@@ -41,10 +43,11 @@ type MetricsSink interface {
 }
 
 type Runtime struct {
-	Traffic TrafficStore
-	Health  HealthProbe
-	Cookies CookieVerifier
-	Metrics MetricsSink
+	Traffic         TrafficStore
+	Health          HealthProbe
+	Cookies         CookieVerifier
+	Metrics         MetricsSink
+	OnCaddyGatherer func(prom.Gatherer)
 }
 
 var (
@@ -93,4 +96,14 @@ func LookupRuntime(id string) *Runtime {
 		}
 	}
 	return defaultRT
+}
+
+func recordCaddyRegistry(runtimeID string, ctx caddyv2.Context) {
+	rt := LookupRuntime(runtimeID)
+	if rt == nil || rt.OnCaddyGatherer == nil {
+		return
+	}
+	if reg := ctx.GetMetricsRegistry(); reg != nil {
+		rt.OnCaddyGatherer(reg)
+	}
 }

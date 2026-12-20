@@ -72,12 +72,15 @@ type MetricsConfig struct {
 }
 
 type PolicyConfig struct {
-	MaxSites                int  `json:"max_sites" yaml:"max_sites"`
-	AllowPrivateUpstreams   bool `json:"allow_private_upstreams" yaml:"allow_private_upstreams"`
-	AllowLoopbackUpstreams  bool `json:"allow_loopback_upstreams" yaml:"allow_loopback_upstreams"`
-	AllowLinkLocalUpstreams bool `json:"allow_link_local_upstreams" yaml:"allow_link_local_upstreams"`
-	AllowContainerIPs       bool `json:"allow_container_ips" yaml:"allow_container_ips"`
-	ResolveUpstreamDNS      bool `json:"resolve_upstream_dns" yaml:"resolve_upstream_dns"`
+	MaxSites                int    `json:"max_sites" yaml:"max_sites"`
+	MaxStreams              int    `json:"max_streams" yaml:"max_streams"`
+	EnableLayer4            bool   `json:"enable_l4" yaml:"enable_l4"`
+	AllowedL4Ports          string `json:"allowed_l4_ports" yaml:"allowed_l4_ports"`
+	AllowPrivateUpstreams   bool   `json:"allow_private_upstreams" yaml:"allow_private_upstreams"`
+	AllowLoopbackUpstreams  bool   `json:"allow_loopback_upstreams" yaml:"allow_loopback_upstreams"`
+	AllowLinkLocalUpstreams bool   `json:"allow_link_local_upstreams" yaml:"allow_link_local_upstreams"`
+	AllowContainerIPs       bool   `json:"allow_container_ips" yaml:"allow_container_ips"`
+	ResolveUpstreamDNS      bool   `json:"resolve_upstream_dns" yaml:"resolve_upstream_dns"`
 }
 
 type RateLimitConfig struct {
@@ -98,13 +101,19 @@ type ACMEConfig struct {
 	Cloudflare CloudflareACMEConfig `json:"cloudflare" yaml:"cloudflare"`
 }
 
+type UIConfig struct {
+	Enabled bool `json:"enabled" yaml:"enabled"`
+}
+
 type Config struct {
 	Listen         string               `json:"listen" yaml:"listen"`
+	PathPrefix     string               `json:"path_prefix" yaml:"path_prefix"`
 	UnixMode       os.FileMode          `json:"unix_mode" yaml:"unix_mode"`
 	DataDir        string               `json:"data_dir" yaml:"data_dir"`
 	AuditLog       string               `json:"audit_log" yaml:"audit_log"`
 	HTTPPort       int                  `json:"http_port" yaml:"http_port"`
 	HTTPSPort      int                  `json:"https_port" yaml:"https_port"`
+	UI             UIConfig             `json:"ui" yaml:"ui"`
 	TLS            TLSConfig            `json:"tls" yaml:"tls"`
 	ACME           ACMEConfig           `json:"acme" yaml:"acme"`
 	Cookie         CookieConfig         `json:"cookie" yaml:"cookie"`
@@ -152,7 +161,10 @@ func Default() Config {
 			},
 		},
 		Policy: PolicyConfig{
-			MaxSites: 256,
+			MaxSites:       256,
+			MaxStreams:     128,
+			EnableLayer4:   false,
+			AllowedL4Ports: "10000-20000",
 		},
 		RateLimit: RateLimitConfig{
 			PerIPRPS:    20,
@@ -244,6 +256,12 @@ func decodeStrictYAML(raw []byte, dst *Config) error {
 func applyEnv(cfg *Config, getenv func(string) string) error {
 	if v := getenv("KEKKAI_LISTEN"); v != "" {
 		cfg.Listen = v
+	}
+	if v := getenv("KEKKAI_PATH_PREFIX"); v != "" {
+		cfg.PathPrefix = v
+	}
+	if err := envBool(getenv, "KEKKAI_UI_ENABLED", &cfg.UI.Enabled); err != nil {
+		return err
 	}
 	if v := getenv("KEKKAI_UNIX_MODE"); v != "" {
 		m, err := strconv.ParseUint(v, 8, 32)
@@ -367,6 +385,15 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	if err := envInt(getenv, "KEKKAI_POLICY_MAX_SITES", &cfg.Policy.MaxSites); err != nil {
 		return err
 	}
+	if err := envInt(getenv, "KEKKAI_POLICY_MAX_STREAMS", &cfg.Policy.MaxStreams); err != nil {
+		return err
+	}
+	if err := envBool(getenv, "KEKKAI_POLICY_ENABLE_L4", &cfg.Policy.EnableLayer4); err != nil {
+		return err
+	}
+	if v := getenv("KEKKAI_POLICY_ALLOWED_L4_PORTS"); v != "" {
+		cfg.Policy.AllowedL4Ports = v
+	}
 	if err := envBool(getenv, "KEKKAI_POLICY_ALLOW_PRIVATE_UPSTREAMS", &cfg.Policy.AllowPrivateUpstreams); err != nil {
 		return err
 	}
@@ -452,6 +479,11 @@ func Validate(cfg *Config) error {
 	if err := validateListenAddr("control API", cfg.Listen); err != nil {
 		return err
 	}
+	normPrefix, err := NormalizePathPrefix(cfg.PathPrefix)
+	if err != nil {
+		return err
+	}
+	cfg.PathPrefix = normPrefix
 	if (cfg.TLS.CertFile != "") != (cfg.TLS.KeyFile != "") {
 		return errors.New("tls.cert_file and tls.key_file must both be set")
 	}
@@ -547,6 +579,29 @@ func Validate(cfg *Config) error {
 	}
 
 	return nil
+}
+
+func NormalizePathPrefix(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "/" {
+		return "", nil
+	}
+	if !strings.HasPrefix(s, "/") {
+		return "", fmt.Errorf("path_prefix must start with '/', got %q", raw)
+	}
+	if strings.ContainsAny(s, "?#\\ \t\r\n") {
+		return "", fmt.Errorf("path_prefix contains invalid characters: %q", raw)
+	}
+	if strings.Contains(s, "//") {
+		return "", fmt.Errorf("path_prefix must not contain empty segments ('//'): %q", raw)
+	}
+	s = strings.TrimRight(s, "/")
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("path_prefix must not contain path traversal segments: %q", raw)
+		}
+	}
+	return s, nil
 }
 
 func validatePositiveDuration(field, raw string) error {

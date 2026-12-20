@@ -35,6 +35,7 @@ type ConfigCompiler interface {
 
 type PolicyEvaluator interface {
 	ValidateSite(site domain.Site) error
+	ValidateStream(stream domain.Stream) error
 	ValidateState(st domain.State) error
 }
 

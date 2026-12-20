@@ -3,9 +3,11 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/sekai-labs/kekkai/internal/core/domain"
@@ -17,6 +19,10 @@ type SiteService interface {
 	PutSite(ctx context.Context, actor string, site domain.Site) (string, error)
 	DeleteSite(ctx context.Context, actor, id string) (string, error)
 	ApplySites(ctx context.Context, actor string, sites []domain.Site) (string, error)
+	ListStreams() []domain.Stream
+	GetStream(id string) (domain.Stream, error)
+	PutStream(ctx context.Context, actor string, stream domain.Stream) (string, error)
+	DeleteStream(ctx context.Context, actor, id string) (string, error)
 	ReviewResources() domain.ResourceReview
 }
 
@@ -40,6 +46,8 @@ type Config struct {
 	RateLimits RateLimitConfig
 	Metrics    MetricsSink
 	Logger     *slog.Logger
+	PathPrefix string
+	UIEnabled  bool
 }
 
 type Server struct {
@@ -50,12 +58,43 @@ type Server struct {
 	keyLimiter *bucketPool
 	metrics    MetricsSink
 	logger     *slog.Logger
+	pathPrefix string
+	uiEnabled  bool
+	uiSessions *uiSessionStore
 	handler    http.Handler
+}
+
+func normalizePathPrefix(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "/" {
+		return "", nil
+	}
+	if !strings.HasPrefix(s, "/") {
+		return "", fmt.Errorf("path_prefix must start with '/', got %q", raw)
+	}
+	if strings.ContainsAny(s, "?#\\ \t\r\n") {
+		return "", fmt.Errorf("path_prefix contains invalid characters: %q", raw)
+	}
+	if strings.Contains(s, "//") {
+		return "", fmt.Errorf("path_prefix must not contain empty segments ('//'): %q", raw)
+	}
+	s = strings.TrimRight(s, "/")
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("path_prefix must not contain path traversal segments: %q", raw)
+		}
+	}
+	return s, nil
 }
 
 func NewServer(cfg Config) (*Server, error) {
 	if cfg.Sites == nil || cfg.Keys == nil {
 		return nil, errors.New("httpapi.Config requires Sites and Keys")
+	}
+
+	prefix, err := normalizePathPrefix(cfg.PathPrefix)
+	if err != nil {
+		return nil, err
 	}
 
 	s := &Server{
@@ -66,16 +105,30 @@ func NewServer(cfg Config) (*Server, error) {
 		keyLimiter: newBucketPool(cfg.RateLimits.PerKeyRPS, cfg.RateLimits.PerKeyBurst),
 		metrics:    cfg.Metrics,
 		logger:     defaultLogger(cfg.Logger),
+		pathPrefix: prefix,
+		uiEnabled:  cfg.UIEnabled,
+	}
+	if s.uiEnabled {
+		s.uiSessions = newUISessionStore(12 * time.Hour)
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("GET /v1/sites", s.withAuth(domain.ScopeRead, s.handleListSites))
-	mux.HandleFunc("GET /v1/sites/{id}", s.withAuth(domain.ScopeRead, s.handleGetSite))
-	mux.HandleFunc("PUT /v1/sites/{id}", s.withAuth(domain.ScopeWrite, s.handlePutSite))
-	mux.HandleFunc("DELETE /v1/sites/{id}", s.withAuth(domain.ScopeWrite, s.handleDeleteSite))
-	mux.HandleFunc("POST /v1/apply", s.withAuth(domain.ScopeWrite, s.handleApply))
-	mux.HandleFunc("GET /v1/system", s.withAuth(domain.ScopeRead, s.handleSystem))
+	p := s.pathPrefix
+	mux.HandleFunc("GET "+p+"/healthz", s.handleHealthz)
+	mux.HandleFunc("GET "+p+"/v1/sites", s.withAuth(domain.ScopeRead, s.handleListSites))
+	mux.HandleFunc("GET "+p+"/v1/sites/{id}", s.withAuth(domain.ScopeRead, s.handleGetSite))
+	mux.HandleFunc("PUT "+p+"/v1/sites/{id}", s.withAuth(domain.ScopeWrite, s.handlePutSite))
+	mux.HandleFunc("DELETE "+p+"/v1/sites/{id}", s.withAuth(domain.ScopeWrite, s.handleDeleteSite))
+	mux.HandleFunc("GET "+p+"/v1/streams", s.withAuth(domain.ScopeRead, s.handleListStreams))
+	mux.HandleFunc("GET "+p+"/v1/streams/{id}", s.withAuth(domain.ScopeRead, s.handleGetStream))
+	mux.HandleFunc("PUT "+p+"/v1/streams/{id}", s.withAuth(domain.ScopeWrite, s.handlePutStream))
+	mux.HandleFunc("DELETE "+p+"/v1/streams/{id}", s.withAuth(domain.ScopeWrite, s.handleDeleteStream))
+	mux.HandleFunc("POST "+p+"/v1/apply", s.withAuth(domain.ScopeWrite, s.handleApply))
+	mux.HandleFunc("GET "+p+"/v1/system", s.withAuth(domain.ScopeRead, s.handleSystem))
+
+	if s.uiEnabled {
+		s.registerUIRoutes(mux)
+	}
 
 	s.handler = s.withLoggingAndRecover(s.withBodyLimit(s.withIPRateLimit(mux)))
 	return s, nil
@@ -157,6 +210,73 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 	rec, _ := keyFromContext(r.Context())
 
 	hash, err := s.sites.DeleteSite(r.Context(), rec.Name, id)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":     id,
+		"config_hash": hash,
+	})
+}
+
+func (s *Server) handleListStreams(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"streams": s.sites.ListStreams()})
+}
+
+func (s *Server) handleGetStream(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	stream, err := s.sites.GetStream(id)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, stream)
+}
+
+func (s *Server) handlePutStream(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, _ := keyFromContext(r.Context())
+
+	var stream domain.Stream
+	if err := decodeStrictJSON(w, r, &stream); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 1 MB limit", "")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid request body", err.Error())
+		return
+	}
+
+	if stream.ID == "" {
+		stream.ID = id
+	} else if stream.ID != id {
+		writeError(w, http.StatusBadRequest, "id_mismatch", "body id does not match URL path id", "")
+		return
+	}
+	if stream.Source == "" {
+		stream.Source = domain.SourceAPI
+	}
+
+	hash, err := s.sites.PutStream(r.Context(), rec.Name, stream)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stream":      stream,
+		"config_hash": hash,
+	})
+}
+
+func (s *Server) handleDeleteStream(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, _ := keyFromContext(r.Context())
+
+	hash, err := s.sites.DeleteStream(r.Context(), rec.Name, id)
 	if err != nil {
 		writeServiceError(w, err)
 		return

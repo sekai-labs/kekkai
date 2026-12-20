@@ -1,7 +1,6 @@
 package docker
 
 import (
-	"fmt"
 	"net"
 	"sort"
 	"strconv"
@@ -70,6 +69,7 @@ func mapContainerToSite(c containerSummary, prefix, defaultNetwork string) (doma
 	site := domain.Site{
 		ID:             id,
 		Host:           host,
+		Protocol:       domain.SiteProtocol(strings.ToLower(strings.TrimSpace(c.Labels[prefix+"protocol"]))),
 		Upstreams:      upstreams,
 		TLS:            tlsMode,
 		Source:         domain.SourceDocker,
@@ -98,11 +98,6 @@ func resolveUpstreams(c containerSummary, prefix, defaultNetwork string) []strin
 		return splitCSV(raw)
 	}
 
-	scheme := strings.ToLower(strings.TrimSpace(c.Labels[prefix+"scheme"]))
-	if scheme == "" {
-		scheme = "http"
-	}
-
 	port := parseIntLabel(c.Labels[prefix+"port"], 0)
 	if port <= 0 {
 		port = pickContainerPort(c.Ports)
@@ -115,10 +110,10 @@ func resolveUpstreams(c containerSummary, prefix, defaultNetwork string) []strin
 
 	ip := pickContainerIP(c.NetworkSettings.Networks, netName)
 	if ip != "" && port > 0 {
-		return []string{fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(ip, strconv.Itoa(port)))}
+		return []string{net.JoinHostPort(ip, strconv.Itoa(port))}
 	}
 	if ip != "" {
-		return []string{fmt.Sprintf("%s://%s", scheme, ip)}
+		return []string{ip}
 	}
 	for _, p := range c.Ports {
 		if p.PublicPort > 0 {
@@ -126,7 +121,7 @@ func resolveUpstreams(c containerSummary, prefix, defaultNetwork string) []strin
 			if hostIP == "" || hostIP == "0.0.0.0" || hostIP == "::" {
 				hostIP = "127.0.0.1"
 			}
-			return []string{fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(hostIP, strconv.Itoa(p.PublicPort)))}
+			return []string{net.JoinHostPort(hostIP, strconv.Itoa(p.PublicPort))}
 		}
 	}
 	return nil

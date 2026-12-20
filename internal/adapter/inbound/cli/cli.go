@@ -14,12 +14,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+	prom "github.com/prometheus/client_golang/prometheus"
 
 	"github.com/sekai-labs/kekkai/internal/adapter/inbound/discovery/docker"
 	"github.com/sekai-labs/kekkai/internal/adapter/inbound/httpapi"
@@ -54,10 +56,34 @@ func runWithIO(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to kekkai config file (.yaml, .yml, .json)")
+	pathPrefix := fs.String("path-prefix", "", "optional URL path prefix/subroute for the control API (e.g. /kekkai)")
+	uiEnabled := fs.Bool("ui", false, "enable lightweight HTMX admin UI at <path_prefix>/ui/")
 	if err := fs.Parse(serveArgs); err != nil {
 		return err
 	}
-	return runServe(*cfgPath, stdout)
+	uiSet := false
+	prefixSet := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "ui":
+			uiSet = true
+		case "path-prefix":
+			prefixSet = true
+		}
+	})
+	return runServe(*cfgPath, serveOverrides{
+		pathPrefix:    *pathPrefix,
+		pathPrefixSet: prefixSet,
+		uiEnabled:     *uiEnabled,
+		uiEnabledSet:  uiSet,
+	}, stdout)
+}
+
+type serveOverrides struct {
+	pathPrefix    string
+	pathPrefixSet bool
+	uiEnabled     bool
+	uiEnabledSet  bool
 }
 
 func runKeyCmd(args []string, stdout, stderr io.Writer) error {
@@ -176,12 +202,22 @@ func runKeyCmd(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
-func runServe(cfgPath string, stdout io.Writer) error {
+func runServe(cfgPath string, ov serveOverrides, stdout io.Writer) error {
 	logger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return err
+	}
+	if ov.pathPrefixSet {
+		norm, err := config.NormalizePathPrefix(ov.pathPrefix)
+		if err != nil {
+			return err
+		}
+		cfg.PathPrefix = norm
+	}
+	if ov.uiEnabledSet {
+		cfg.UI.Enabled = ov.uiEnabled
 	}
 
 	store, err := filestore.NewStateStore(filepath.Join(cfg.DataDir, "state.json"))
@@ -198,9 +234,27 @@ func runServe(cfgPath string, stdout io.Writer) error {
 	}
 	defer func() { _ = aud.Close() }()
 
+	reservedPorts := []int{cfg.HTTPPort, cfg.HTTPSPort}
+	if _, pStr, err := net.SplitHostPort(cfg.Listen); err == nil {
+		if p, err := strconv.Atoi(pStr); err == nil {
+			reservedPorts = append(reservedPorts, p)
+		}
+	}
+	if cfg.Metrics.Enabled {
+		if _, pStr, err := net.SplitHostPort(cfg.Metrics.Listen); err == nil {
+			if p, err := strconv.Atoi(pStr); err == nil {
+				reservedPorts = append(reservedPorts, p)
+			}
+		}
+	}
+
 	verifier := cookie.NewVerifier([]byte(cfg.Cookie.Secret))
 	pol := policy.NewValidator(policy.Config{
 		MaxSites:                cfg.Policy.MaxSites,
+		MaxStreams:              cfg.Policy.MaxStreams,
+		EnableLayer4:            cfg.Policy.EnableLayer4,
+		AllowedL4Ports:          cfg.Policy.AllowedL4Ports,
+		ReservedPorts:           reservedPorts,
 		AllowPrivateUpstreams:   cfg.Policy.AllowPrivateUpstreams,
 		AllowLoopbackUpstreams:  cfg.Policy.AllowLoopbackUpstreams,
 		AllowLinkLocalUpstreams: cfg.Policy.AllowLinkLocalUpstreams,
@@ -240,6 +294,11 @@ func runServe(cfgPath string, stdout io.Writer) error {
 		Health:  sampler,
 		Cookies: verifier,
 		Metrics: metricsSink,
+		OnCaddyGatherer: func(g prom.Gatherer) {
+			if met != nil {
+				met.SetExtraGatherer(g)
+			}
+		},
 	})
 
 	compiler := caddy.NewCompiler(caddy.Options{
@@ -268,6 +327,13 @@ func runServe(cfgPath string, stdout io.Writer) error {
 	})
 	if err != nil {
 		return err
+	}
+
+	if os.Getenv("XDG_CONFIG_HOME") == "" {
+		_ = os.Setenv("XDG_CONFIG_HOME", filepath.Join(cfg.DataDir, ".config"))
+	}
+	if os.Getenv("XDG_DATA_HOME") == "" {
+		_ = os.Setenv("XDG_DATA_HOME", filepath.Join(cfg.DataDir, ".local"))
 	}
 
 	initialState := store.Current()
@@ -334,8 +400,10 @@ func runServe(cfgPath string, stdout io.Writer) error {
 			PerKeyRPS:   cfg.RateLimit.PerKeyRPS,
 			PerKeyBurst: cfg.RateLimit.PerKeyBurst,
 		},
-		Metrics: metricsSink,
-		Logger:  logger,
+		Metrics:    metricsSink,
+		Logger:     logger,
+		PathPrefix: cfg.PathPrefix,
+		UIEnabled:  cfg.UI.Enabled,
 	})
 	if err != nil {
 		return err
@@ -390,7 +458,12 @@ func runServe(cfgPath string, stdout io.Writer) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("control API listening", "addr", cfg.Listen, "mtls", cfg.TLS.ClientCAFile != "")
+		logger.Info("control API listening",
+			"addr", cfg.Listen,
+			"path_prefix", cfg.PathPrefix,
+			"ui_enabled", cfg.UI.Enabled,
+			"mtls", cfg.TLS.ClientCAFile != "",
+		)
 		var serveErr error
 		if tlsCfg != nil {
 			serveErr = httpSrv.ServeTLS(ln, "", "")

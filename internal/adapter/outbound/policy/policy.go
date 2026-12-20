@@ -14,7 +14,10 @@ import (
 	"github.com/sekai-labs/kekkai/internal/core/domain"
 )
 
-const DefaultMaxSites = 256
+const (
+	DefaultMaxSites   = 256
+	DefaultMaxStreams = 128
+)
 
 var (
 	idRegex     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
@@ -24,6 +27,10 @@ var (
 
 type Config struct {
 	MaxSites                int
+	MaxStreams              int
+	EnableLayer4            bool
+	AllowedL4Ports          string
+	ReservedPorts           []int
 	AllowPrivateUpstreams   bool
 	AllowLoopbackUpstreams  bool
 	AllowLinkLocalUpstreams bool
@@ -33,18 +40,38 @@ type Config struct {
 	LookupIP                func(ctx context.Context, network, host string) ([]net.IP, error)
 }
 
+type portRange struct {
+	min int
+	max int
+}
+
 type Validator struct {
-	cfg Config
+	cfg           Config
+	allowedRanges []portRange
+	reserved      map[int]struct{}
 }
 
 func NewValidator(cfg Config) *Validator {
 	if cfg.MaxSites <= 0 {
 		cfg.MaxSites = DefaultMaxSites
 	}
+	if cfg.MaxStreams <= 0 {
+		cfg.MaxStreams = DefaultMaxStreams
+	}
 	if cfg.LookupIP == nil {
 		cfg.LookupIP = net.DefaultResolver.LookupIP
 	}
-	return &Validator{cfg: cfg}
+	reserved := make(map[int]struct{}, len(cfg.ReservedPorts))
+	for _, p := range cfg.ReservedPorts {
+		if p > 0 {
+			reserved[p] = struct{}{}
+		}
+	}
+	return &Validator{
+		cfg:           cfg,
+		allowedRanges: parsePortRanges(cfg.AllowedL4Ports),
+		reserved:      reserved,
+	}
 }
 
 func (v *Validator) ValidateState(st domain.State) error {
@@ -63,6 +90,23 @@ func (v *Validator) ValidateState(st domain.State) error {
 		}
 		seenHosts[hostKey] = site.ID
 	}
+
+	if len(st.Streams) > v.cfg.MaxStreams {
+		return fmt.Errorf("%w: stream limit exceeded: %d > %d", domain.ErrPolicyViolation, len(st.Streams), v.cfg.MaxStreams)
+	}
+	seenL4 := make(map[string]string, len(st.Streams))
+	for _, stream := range st.SortedStreams() {
+		if err := v.ValidateStream(stream); err != nil {
+			return fmt.Errorf("stream %q: %w", stream.ID, err)
+		}
+		if stream.Protocol != domain.StreamTLSPassthrough {
+			key := fmt.Sprintf("%s:%d", stream.Protocol, stream.ListenPort)
+			if prevID, exists := seenL4[key]; exists && prevID != stream.ID {
+				return fmt.Errorf("%w: duplicate stream listener %s used by %q and %q", domain.ErrPolicyViolation, key, prevID, stream.ID)
+			}
+			seenL4[key] = stream.ID
+		}
+	}
 	return nil
 }
 
@@ -72,6 +116,11 @@ func (v *Validator) ValidateSite(site domain.Site) error {
 	}
 	if err := ValidateHostname(site.Host); err != nil {
 		return fmt.Errorf("%w: invalid host: %w", domain.ErrPolicyViolation, err)
+	}
+	switch site.EffectiveProtocol() {
+	case domain.ProtocolHTTP, domain.ProtocolGRPC, domain.ProtocolGRPCS:
+	default:
+		return fmt.Errorf("%w: invalid protocol %q (must be \"http\", \"grpc\", or \"grpcs\")", domain.ErrPolicyViolation, site.Protocol)
 	}
 	switch site.TLS {
 	case domain.TLSAuto, domain.TLSOff:
@@ -103,6 +152,87 @@ func (v *Validator) ValidateSite(site domain.Site) error {
 	}
 
 	return nil
+}
+
+func (v *Validator) ValidateStream(stream domain.Stream) error {
+	if !v.cfg.EnableLayer4 {
+		return fmt.Errorf("%w: layer 4 streams are disabled by policy", domain.ErrPolicyViolation)
+	}
+	if !idRegex.MatchString(stream.ID) {
+		return fmt.Errorf("%w: invalid stream id: must be 1-64 chars [a-zA-Z0-9._-] starting with alphanumeric", domain.ErrPolicyViolation)
+	}
+	switch stream.Protocol {
+	case domain.StreamTCP, domain.StreamUDP:
+	case domain.StreamTLSPassthrough:
+		if len(stream.SNI) == 0 {
+			return fmt.Errorf("%w: tls_passthrough stream requires at least one sni hostname", domain.ErrPolicyViolation)
+		}
+		for _, sni := range stream.SNI {
+			if err := ValidateHostname(sni); err != nil {
+				return fmt.Errorf("%w: invalid sni %q: %w", domain.ErrPolicyViolation, sni, err)
+			}
+		}
+	default:
+		return fmt.Errorf("%w: invalid stream protocol %q (must be \"tcp\", \"udp\", or \"tls_passthrough\")", domain.ErrPolicyViolation, stream.Protocol)
+	}
+	if stream.ListenPort < 1 || stream.ListenPort > 65535 {
+		return fmt.Errorf("%w: listen_port must be 1..65535", domain.ErrPolicyViolation)
+	}
+	if _, isReserved := v.reserved[stream.ListenPort]; isReserved {
+		return fmt.Errorf("%w: listen_port %d conflicts with reserved service port", domain.ErrPolicyViolation, stream.ListenPort)
+	}
+	if !v.isL4PortAllowed(stream.ListenPort) {
+		return fmt.Errorf("%w: listen_port %d is outside allowed_l4_ports", domain.ErrPolicyViolation, stream.ListenPort)
+	}
+	if len(stream.Upstreams) == 0 {
+		return fmt.Errorf("%w: at least one upstream is required", domain.ErrPolicyViolation)
+	}
+	allowPrivate := v.cfg.AllowPrivateUpstreams || (stream.EffectiveSource() == domain.SourceDocker && v.cfg.AllowContainerIPs)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, u := range stream.Upstreams {
+		if err := v.validateUpstream(ctx, u, allowPrivate); err != nil {
+			return fmt.Errorf("%w: invalid upstream %q: %w", domain.ErrPolicyViolation, u, err)
+		}
+	}
+	return nil
+}
+
+func (v *Validator) isL4PortAllowed(port int) bool {
+	if len(v.allowedRanges) == 0 {
+		return false
+	}
+	for _, r := range v.allowedRanges {
+		if port >= r.min && port <= r.max {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePortRanges(spec string) []portRange {
+	if strings.TrimSpace(spec) == "" {
+		return nil
+	}
+	var out []portRange
+	for _, part := range strings.Split(spec, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if loStr, hiStr, ok := strings.Cut(part, "-"); ok {
+			lo, e1 := strconv.Atoi(strings.TrimSpace(loStr))
+			hi, e2 := strconv.Atoi(strings.TrimSpace(hiStr))
+			if e1 == nil && e2 == nil && lo >= 1 && hi <= 65535 && lo <= hi {
+				out = append(out, portRange{min: lo, max: hi})
+			}
+			continue
+		}
+		if p, err := strconv.Atoi(part); err == nil && p >= 1 && p <= 65535 {
+			out = append(out, portRange{min: p, max: p})
+		}
+	}
+	return out
 }
 
 func (v *Validator) validateCookieGate(cg *domain.CookieGateConfig) error {

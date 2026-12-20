@@ -276,6 +276,56 @@ func TestCompilerCloudflareACME(t *testing.T) {
 	}
 }
 
+func TestCompilerGRPCAndLayer4(t *testing.T) {
+	st := domain.NewEmptyState()
+	st.Sites["grpc-svc"] = domain.Site{
+		ID:        "grpc-svc",
+		Host:      "grpc.example.com",
+		Protocol:  domain.ProtocolGRPC,
+		Upstreams: []string{"10.0.0.10:50051"},
+		TLS:       domain.TLSOff,
+	}
+	st.Streams["pg-tcp"] = domain.Stream{
+		ID:         "pg-tcp",
+		Protocol:   domain.StreamTCP,
+		ListenPort: 15432,
+		Upstreams:  []string{"10.0.0.20:5432"},
+	}
+	st.Streams["dns-udp"] = domain.Stream{
+		ID:         "dns-udp",
+		Protocol:   domain.StreamUDP,
+		ListenPort: 15353,
+		Upstreams:  []string{"10.0.0.21:5353"},
+	}
+	st.Streams["tls-sni"] = domain.Stream{
+		ID:         "tls-sni",
+		Protocol:   domain.StreamTLSPassthrough,
+		ListenPort: 10443,
+		SNI:        []string{"app.example.com"},
+		Upstreams:  []string{"10.0.0.22:443"},
+	}
+
+	c := NewCompiler(Options{HTTPPort: 18080, HTTPSPort: 18443})
+	raw, _, err := c.Compile(st)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{
+		`"h2c"`,
+		`"layer4"`,
+		`"srv_l4_tcp_15432"`,
+		`"udp/:15353"`,
+		`"sni"`,
+		`"app.example.com"`,
+		`"handler": "proxy"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %s in compiled JSON:\n%s", want, s)
+		}
+	}
+}
+
 func BenchmarkCompilerCompile(b *testing.B) {
 	st := domain.NewEmptyState()
 	st.Sites["s1"] = domain.Site{

@@ -200,6 +200,54 @@ func TestACMECloudflareValidation(t *testing.T) {
 	}
 }
 
+func TestPathPrefixAndUIEnvAndValidation(t *testing.T) {
+	env := map[string]string{
+		"KEKKAI_PATH_PREFIX": "/kekkai/",
+		"KEKKAI_UI_ENABLED":  "true",
+	}
+	cfg, err := LoadWithEnv("", func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadWithEnv failed: %v", err)
+	}
+	if cfg.PathPrefix != "/kekkai" {
+		t.Fatalf("expected normalized path prefix /kekkai, got %q", cfg.PathPrefix)
+	}
+	if !cfg.UI.Enabled {
+		t.Fatal("expected UI.Enabled=true")
+	}
+
+	validCases := map[string]string{
+		"":              "",
+		"/":             "",
+		"/kekkai":       "/kekkai",
+		"/kekkai/":      "/kekkai",
+		"/admin/kekkai": "/admin/kekkai",
+	}
+	for in, want := range validCases {
+		got, err := NormalizePathPrefix(in)
+		if err != nil {
+			t.Fatalf("NormalizePathPrefix(%q) unexpected err: %v", in, err)
+		}
+		if got != want {
+			t.Fatalf("NormalizePathPrefix(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	invalidCases := []string{
+		"kekkai",
+		"/kekkai//admin",
+		"/kekkai/../secret",
+		"/kekkai?foo=bar",
+		"/kekkai#frag",
+		"/kekkai space",
+	}
+	for _, in := range invalidCases {
+		if _, err := NormalizePathPrefix(in); err == nil {
+			t.Fatalf("NormalizePathPrefix(%q) expected error", in)
+		}
+	}
+}
+
 func BenchmarkLoadDefaultsAndValidate(b *testing.B) {
 	getenv := func(string) string { return "" }
 	b.ReportAllocs()

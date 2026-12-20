@@ -29,7 +29,8 @@ func (CookieGate) CaddyModule() caddyv2.ModuleInfo {
 	}
 }
 
-func (m *CookieGate) Provision(_ caddyv2.Context) error {
+func (m *CookieGate) Provision(ctx caddyv2.Context) error {
+	recordCaddyRegistry(m.RuntimeID, ctx)
 	if m.CookieName == "" {
 		m.CookieName = "kekkai_gate"
 	}

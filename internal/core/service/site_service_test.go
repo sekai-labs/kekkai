@@ -102,6 +102,10 @@ func (p *stubPolicy) ValidateSite(site domain.Site) error {
 	return p.err
 }
 
+func (p *stubPolicy) ValidateStream(stream domain.Stream) error {
+	return p.err
+}
+
 func (p *stubPolicy) ValidateState(st domain.State) error {
 	return p.err
 }

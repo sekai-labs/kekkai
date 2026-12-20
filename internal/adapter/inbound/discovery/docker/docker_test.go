@@ -119,7 +119,7 @@ func TestListContainersAndLabelMapping(t *testing.T) {
 	if s.ID != "web-app" || s.Host != "app.example.com" || s.TLS != domain.TLSOff || s.Source != domain.SourceDocker {
 		t.Fatalf("unexpected site core fields: %+v", s)
 	}
-	if len(s.Upstreams) != 1 || s.Upstreams[0] != "http://172.18.0.10:8080" {
+	if len(s.Upstreams) != 1 || s.Upstreams[0] != "172.18.0.10:8080" {
 		t.Fatalf("unexpected upstreams: %+v", s.Upstreams)
 	}
 	if s.CookieGate == nil || !s.CookieGate.Enabled || s.CookieGate.CookieName != "kg_tok" || !s.CookieGate.BindIP || s.CookieGate.RejectStatus != 403 {

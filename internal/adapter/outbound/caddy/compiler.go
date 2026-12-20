@@ -48,8 +48,40 @@ type adminConfig struct {
 }
 
 type appsConfig struct {
-	HTTP *httpApp `json:"http"`
-	TLS  *tlsApp  `json:"tls,omitempty"`
+	HTTP   *httpApp   `json:"http"`
+	TLS    *tlsApp    `json:"tls,omitempty"`
+	Layer4 *layer4App `json:"layer4,omitempty"`
+}
+
+type layer4App struct {
+	Servers map[string]*layer4Server `json:"servers"`
+}
+
+type layer4Server struct {
+	Listen []string      `json:"listen"`
+	Routes []layer4Route `json:"routes"`
+}
+
+type layer4Route struct {
+	Match  []layer4Match  `json:"match,omitempty"`
+	Handle []layer4Handle `json:"handle"`
+}
+
+type layer4Match struct {
+	TLS *layer4TLSMatch `json:"tls,omitempty"`
+}
+
+type layer4TLSMatch struct {
+	SNI []string `json:"sni,omitempty"`
+}
+
+type layer4Handle struct {
+	Handler   string           `json:"handler"`
+	Upstreams []layer4Upstream `json:"upstreams,omitempty"`
+}
+
+type layer4Upstream struct {
+	Dial []string `json:"dial"`
 }
 
 type tlsApp struct {
@@ -141,9 +173,18 @@ type circuitBreakerHandler struct {
 }
 
 type reverseProxyCfg struct {
-	Handler   string        `json:"handler"`
-	Upstreams []upstreamCfg `json:"upstreams"`
+	Handler   string             `json:"handler"`
+	Upstreams []upstreamCfg      `json:"upstreams"`
+	Transport *httpTransportCfg  `json:"transport,omitempty"`
 }
+
+type httpTransportCfg struct {
+	Protocol string         `json:"protocol"`
+	Versions []string       `json:"versions,omitempty"`
+	TLS      *emptyTLSObj   `json:"tls,omitempty"`
+}
+
+type emptyTLSObj struct{}
 
 type upstreamCfg struct {
 	Dial string `json:"dial"`
@@ -191,9 +232,25 @@ func (c *Compiler) Compile(st domain.State) ([]byte, string, error) {
 		for _, u := range site.Upstreams {
 			upstreams = append(upstreams, upstreamCfg{Dial: u})
 		}
+		var transport *httpTransportCfg
+		switch site.EffectiveProtocol() {
+		case domain.ProtocolGRPC:
+			transport = &httpTransportCfg{
+				Protocol: "http",
+				Versions: []string{"h2c", "2"},
+			}
+		case domain.ProtocolGRPCS:
+			transport = &httpTransportCfg{
+				Protocol: "http",
+				Versions: []string{"2"},
+				TLS:      &emptyTLSObj{},
+			}
+		}
+
 		handles = append(handles, reverseProxyCfg{
 			Handler:   "reverse_proxy",
 			Upstreams: upstreams,
+			Transport: transport,
 		})
 
 		route := routeConfig{
@@ -263,6 +320,39 @@ func (c *Compiler) Compile(st domain.State) ([]byte, string, error) {
 		}
 	}
 
+	var l4App *layer4App
+	if len(st.Streams) > 0 {
+		l4Servers := make(map[string]*layer4Server)
+		for _, stream := range st.SortedStreams() {
+			protoPrefix := ""
+			srvKey := fmt.Sprintf("srv_l4_tcp_%d", stream.ListenPort)
+			if stream.Protocol == domain.StreamUDP {
+				protoPrefix = "udp/"
+				srvKey = fmt.Sprintf("srv_l4_udp_%d", stream.ListenPort)
+			}
+			srv, exists := l4Servers[srvKey]
+			if !exists {
+				srv = &layer4Server{
+					Listen: []string{fmt.Sprintf("%s:%d", protoPrefix, stream.ListenPort)},
+				}
+				l4Servers[srvKey] = srv
+			}
+			route := layer4Route{
+				Handle: []layer4Handle{{
+					Handler:   "proxy",
+					Upstreams: []layer4Upstream{{Dial: stream.Upstreams}},
+				}},
+			}
+			if stream.Protocol == domain.StreamTLSPassthrough && len(stream.SNI) > 0 {
+				route.Match = []layer4Match{{
+					TLS: &layer4TLSMatch{SNI: stream.SNI},
+				}}
+			}
+			srv.Routes = append(srv.Routes, route)
+		}
+		l4App = &layer4App{Servers: l4Servers}
+	}
+
 	cfg := caddyConfig{
 		Admin: &adminConfig{Disabled: true},
 		Apps: &appsConfig{
@@ -270,7 +360,8 @@ func (c *Compiler) Compile(st domain.State) ([]byte, string, error) {
 				Metrics: httpMet,
 				Servers: servers,
 			},
-			TLS: tlsCfg,
+			TLS:    tlsCfg,
+			Layer4: l4App,
 		},
 	}
 

@@ -36,7 +36,8 @@ func (CircuitBreaker) CaddyModule() caddyv2.ModuleInfo {
 	}
 }
 
-func (m *CircuitBreaker) Provision(_ caddyv2.Context) error {
+func (m *CircuitBreaker) Provision(ctx caddyv2.Context) error {
+	recordCaddyRegistry(m.RuntimeID, ctx)
 	m.parsed = make([]parsedCBZone, 0, len(m.Zones))
 	for _, z := range m.Zones {
 		win, err := time.ParseDuration(z.Window)

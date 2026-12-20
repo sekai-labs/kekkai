@@ -28,7 +28,8 @@ func (RateLimit) CaddyModule() caddyv2.ModuleInfo {
 	}
 }
 
-func (m *RateLimit) Provision(_ caddyv2.Context) error {
+func (m *RateLimit) Provision(ctx caddyv2.Context) error {
+	recordCaddyRegistry(m.RuntimeID, ctx)
 	return nil
 }
 

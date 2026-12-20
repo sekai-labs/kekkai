@@ -3,16 +3,20 @@ package prometheus
 import (
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/sekai-labs/kekkai/internal/core/domain"
 )
 
 type Collector struct {
+	mu               sync.RWMutex
 	reg              *prometheus.Registry
+	extraGatherer    prometheus.Gatherer
 	apiRequests      *prometheus.CounterVec
 	apiDuration      *prometheus.HistogramVec
 	caddyReloads     *prometheus.CounterVec
@@ -191,10 +195,27 @@ func (c *Collector) Registry() *prometheus.Registry {
 	return c.reg
 }
 
-func (c *Collector) Handler(includeDefaultGatherer bool) http.Handler {
-	if includeDefaultGatherer {
-		g := prometheus.Gatherers{c.reg, prometheus.DefaultGatherer}
-		return promhttp.HandlerFor(g, promhttp.HandlerOpts{})
+func (c *Collector) SetExtraGatherer(g prometheus.Gatherer) {
+	if c == nil {
+		return
 	}
-	return promhttp.HandlerFor(c.reg, promhttp.HandlerOpts{})
+	c.mu.Lock()
+	c.extraGatherer = g
+	c.mu.Unlock()
+}
+
+func (c *Collector) Handler(includeDefaultGatherer bool) http.Handler {
+	gf := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+		gatherers := prometheus.Gatherers{c.reg}
+		c.mu.RLock()
+		extra := c.extraGatherer
+		c.mu.RUnlock()
+		if extra != nil {
+			gatherers = append(gatherers, extra)
+		} else if includeDefaultGatherer {
+			gatherers = append(gatherers, prometheus.DefaultGatherer)
+		}
+		return gatherers.Gather()
+	})
+	return promhttp.HandlerFor(gf, promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})
 }

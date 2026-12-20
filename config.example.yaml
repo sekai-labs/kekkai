@@ -1,11 +1,17 @@
 # kekkai example configuration (YAML, JSON, or KEKKAI_* env vars are supported; unknown fields are rejected).
 
 listen: "127.0.0.1:9443"
+# Optional path prefix/subroute for the control API and UI (e.g. "/kekkai").
+path_prefix: ""
 unix_mode: 0660
 data_dir: "/var/lib/kekkai"
 audit_log: "/var/lib/kekkai/audit.jsonl"
 http_port: 80
 https_port: 443
+
+# Optional lightweight HTMX admin UI served at <path_prefix>/ui/ (also KEKKAI_UI_ENABLED or -ui flag).
+ui:
+  enabled: false
 
 # Optional TLS and mTLS for the control API listener.
 # tls:
@@ -60,6 +66,9 @@ discovery:
 # Policy validation rules (SSRF protections enabled by default).
 policy:
   max_sites: 256
+  max_streams: 128
+  enable_l4: false
+  allowed_l4_ports: "10000-20000"
   allow_private_upstreams: false
   allow_loopback_upstreams: false
   allow_link_local_upstreams: false

@@ -153,6 +153,65 @@ func TestPolicyNoLeak(t *testing.T) {
 	}
 }
 
+func TestValidateGRPCAndLayer4Streams(t *testing.T) {
+	vDisabled := NewValidator(Config{AllowPrivateUpstreams: true})
+	if err := vDisabled.ValidateSite(domain.Site{
+		ID:        "grpc1",
+		Host:      "grpc.example.com",
+		Protocol:  domain.ProtocolGRPC,
+		Upstreams: []string{"10.0.0.10:50051"},
+		TLS:       domain.TLSOff,
+	}); err != nil {
+		t.Fatalf("expected grpc site to be valid: %v", err)
+	}
+	if err := vDisabled.ValidateSite(domain.Site{
+		ID:        "badproto",
+		Host:      "bad.example.com",
+		Protocol:  "ftp",
+		Upstreams: []string{"10.0.0.10:21"},
+		TLS:       domain.TLSOff,
+	}); !errors.Is(err, domain.ErrPolicyViolation) {
+		t.Fatalf("expected bad protocol error, got %v", err)
+	}
+
+	tcpStream := domain.Stream{
+		ID:         "pg",
+		Protocol:   domain.StreamTCP,
+		ListenPort: 15432,
+		Upstreams:  []string{"10.0.0.20:5432"},
+	}
+	if err := vDisabled.ValidateStream(tcpStream); !errors.Is(err, domain.ErrPolicyViolation) {
+		t.Fatalf("expected L4 disabled error, got %v", err)
+	}
+
+	vL4 := NewValidator(Config{
+		EnableLayer4:          true,
+		AllowedL4Ports:        "10000-20000",
+		ReservedPorts:         []int{80, 443, 9443},
+		AllowPrivateUpstreams: true,
+	})
+	if err := vL4.ValidateStream(tcpStream); err != nil {
+		t.Fatalf("expected valid tcp stream, got %v", err)
+	}
+	if err := vL4.ValidateStream(domain.Stream{
+		ID:         "badport",
+		Protocol:   domain.StreamUDP,
+		ListenPort: 53,
+		Upstreams:  []string{"10.0.0.20:5353"},
+	}); !errors.Is(err, domain.ErrPolicyViolation) {
+		t.Fatalf("expected out-of-range L4 port error, got %v", err)
+	}
+	if err := vL4.ValidateStream(domain.Stream{
+		ID:         "sni",
+		Protocol:   domain.StreamTLSPassthrough,
+		ListenPort: 10443,
+		SNI:        []string{"db.example.com"},
+		Upstreams:  []string{"10.0.0.30:443"},
+	}); err != nil {
+		t.Fatalf("expected valid tls_passthrough stream, got %v", err)
+	}
+}
+
 func BenchmarkValidateSite(b *testing.B) {
 	v := NewValidator(Config{AllowContainerIPs: true, CookieSecretConfigured: true})
 	site := domain.Site{

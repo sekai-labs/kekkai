@@ -9,6 +9,22 @@ const (
 	TLSOff  TLSMode = "off"
 )
 
+type SiteProtocol string
+
+const (
+	ProtocolHTTP  SiteProtocol = "http"
+	ProtocolGRPC  SiteProtocol = "grpc"
+	ProtocolGRPCS SiteProtocol = "grpcs"
+)
+
+type StreamProtocol string
+
+const (
+	StreamTCP            StreamProtocol = "tcp"
+	StreamUDP            StreamProtocol = "udp"
+	StreamTLSPassthrough StreamProtocol = "tls_passthrough"
+)
+
 type SiteSource string
 
 const (
@@ -91,12 +107,49 @@ type CookieGateConfig struct {
 type Site struct {
 	ID             string                `json:"id"`
 	Host           string                `json:"host"`
+	Protocol       SiteProtocol          `json:"protocol,omitempty"`
 	Upstreams      []string              `json:"upstreams"`
 	TLS            TLSMode               `json:"tls"`
 	Source         SiteSource            `json:"source,omitempty"`
 	CookieGate     *CookieGateConfig     `json:"cookie_gate,omitempty"`
 	RateLimit      *RateLimitConfig      `json:"rate_limit,omitempty"`
 	CircuitBreaker *CircuitBreakerConfig `json:"circuit_breaker,omitempty"`
+}
+
+func (s Site) EffectiveProtocol() SiteProtocol {
+	if s.Protocol == "" {
+		return ProtocolHTTP
+	}
+	return s.Protocol
+}
+
+type Stream struct {
+	ID         string         `json:"id"`
+	Protocol   StreamProtocol `json:"protocol"`
+	ListenPort int            `json:"listen_port"`
+	SNI        []string       `json:"sni,omitempty"`
+	Upstreams  []string       `json:"upstreams"`
+	Source     SiteSource     `json:"source,omitempty"`
+}
+
+func (s Stream) EffectiveSource() SiteSource {
+	if s.Source == "" {
+		return SourceAPI
+	}
+	return s.Source
+}
+
+func (s Stream) Clone() Stream {
+	out := s
+	if s.SNI != nil {
+		out.SNI = make([]string, len(s.SNI))
+		copy(out.SNI, s.SNI)
+	}
+	if s.Upstreams != nil {
+		out.Upstreams = make([]string, len(s.Upstreams))
+		copy(out.Upstreams, s.Upstreams)
+	}
+	return out
 }
 
 func (s Site) EffectiveSource() SiteSource {
@@ -151,14 +204,16 @@ func (s Site) Clone() Site {
 }
 
 type State struct {
-	Version int             `json:"version"`
-	Sites   map[string]Site `json:"sites"`
+	Version int               `json:"version"`
+	Sites   map[string]Site   `json:"sites"`
+	Streams map[string]Stream `json:"streams,omitempty"`
 }
 
 func NewEmptyState() State {
 	return State{
 		Version: 1,
 		Sites:   make(map[string]Site),
+		Streams: make(map[string]Stream),
 	}
 }
 
@@ -166,9 +221,26 @@ func (s State) Clone() State {
 	out := State{
 		Version: s.Version,
 		Sites:   make(map[string]Site, len(s.Sites)),
+		Streams: make(map[string]Stream, len(s.Streams)),
 	}
 	for id, site := range s.Sites {
 		out.Sites[id] = site.Clone()
+	}
+	for id, st := range s.Streams {
+		out.Streams[id] = st.Clone()
+	}
+	return out
+}
+
+func (s State) SortedStreams() []Stream {
+	ids := make([]string, 0, len(s.Streams))
+	for id := range s.Streams {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]Stream, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, s.Streams[id].Clone())
 	}
 	return out
 }

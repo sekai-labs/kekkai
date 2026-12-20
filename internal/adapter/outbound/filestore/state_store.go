@@ -38,6 +38,9 @@ func NewStateStore(path string) (*StateStore, error) {
 		if st.Sites == nil {
 			st.Sites = make(map[string]domain.Site)
 		}
+		if st.Streams == nil {
+			st.Streams = make(map[string]domain.Stream)
+		}
 		if st.Version == 0 {
 			st.Version = 1
 		}
@@ -61,6 +64,9 @@ func (s *StateStore) Commit(next domain.State) error {
 	}
 	if next.Sites == nil {
 		next.Sites = make(map[string]domain.Site)
+	}
+	if next.Streams == nil {
+		next.Streams = make(map[string]domain.Stream)
 	}
 
 	data, err := json.MarshalIndent(next, "", "  ")
