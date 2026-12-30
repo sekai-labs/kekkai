@@ -71,6 +71,31 @@ func TestSamplerCgroupV2AndEWMA(t *testing.T) {
 	}
 }
 
+func TestSamplerConfiguredMemoryLimit(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	writeTestFile(t, proc, "meminfo", "MemTotal:       4000 kB\nMemAvailable:   1000 kB\n")
+	s := NewSampler(Config{
+		SampleInterval:   time.Minute,
+		EWMAAlpha:        1,
+		MemoryLimitBytes: 2048 * 1024,
+		CgroupV2Dir:      filepath.Join(root, "cg2"),
+		CgroupV1Dir:      filepath.Join(root, "cg1"),
+		ProcDir:          proc,
+	})
+	defer s.Stop()
+	snap := s.Snapshot()
+	if snap.MemorySource != "config" {
+		t.Fatalf("expected config memory source, got %q", snap.MemorySource)
+	}
+	if snap.MemoryLimit != 2048*1024 {
+		t.Fatalf("expected configured limit, got %d", snap.MemoryLimit)
+	}
+	if snap.MemRatio != 1 {
+		t.Fatalf("expected clamped ratio 1 for usage above limit, got %v", snap.MemRatio)
+	}
+}
+
 func TestSamplerCgroupV1Fallback(t *testing.T) {
 	root := t.TempDir()
 	cg2 := filepath.Join(root, "cg2")

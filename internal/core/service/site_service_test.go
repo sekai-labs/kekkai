@@ -95,10 +95,16 @@ func (p *stubProxy) lastLoad() []byte {
 }
 
 type stubPolicy struct {
-	err error
+	err        error
+	siteErrors map[string]error
 }
 
 func (p *stubPolicy) ValidateSite(site domain.Site) error {
+	if p.siteErrors != nil {
+		if err, ok := p.siteErrors[site.ID]; ok {
+			return err
+		}
+	}
 	return p.err
 }
 
@@ -438,6 +444,48 @@ func TestSiteServiceReconcileDiscoveredPreservesSources(t *testing.T) {
 	}
 	if _, err := svc.GetSite("api-site"); err != nil {
 		t.Fatalf("expected api site preserved, got err=%v", err)
+	}
+}
+
+func TestSiteServiceReconcileDiscoveredSkipsInvalid(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemStateRepo()
+	proxy := &stubProxy{}
+	audit := &stubAudit{}
+	policy := &stubPolicy{siteErrors: map[string]error{"bad": errors.New("policy violation: private upstream")}}
+	svc, err := NewSiteService(SiteServiceConfig{
+		Repo:     repo,
+		Compiler: &stubCompiler{},
+		Proxy:    proxy,
+		Policy:   policy,
+		Audit:    audit,
+		MaxSites: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	discovered := []domain.Site{
+		{ID: "good", Host: "good.example.com", Upstreams: []string{"172.17.0.2:80"}, TLS: domain.TLSOff},
+		{ID: "bad", Host: "bad.example.com", Upstreams: []string{"10.0.0.5:80"}, TLS: domain.TLSOff},
+	}
+	if _, err := svc.ReconcileDiscovered(ctx, domain.SourceDocker, discovered); err != nil {
+		t.Fatalf("ReconcileDiscovered: %v", err)
+	}
+	if _, err := svc.GetSite("good"); err != nil {
+		t.Fatalf("expected valid discovered site to be applied, got %v", err)
+	}
+	if _, err := svc.GetSite("bad"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected invalid discovered site to be skipped, got %v", err)
+	}
+	foundSkip := false
+	for _, ev := range audit.events {
+		if ev.Action == "discovery.skip" && ev.SiteID == "bad" && ev.Result == "denied" {
+			foundSkip = true
+		}
+	}
+	if !foundSkip {
+		t.Fatalf("expected discovery.skip audit event, got %+v", audit.events)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"time"
 
 	caddyv2 "github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -86,7 +87,11 @@ func (m RateLimit) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 
 		allowed, rem, retryAfter, err := rt.Traffic.Allow(r.Context(), key, rps, burst)
 		if err != nil {
-			continue
+			allowed = false
+			rem = 0
+			if retryAfter <= 0 {
+				retryAfter = time.Second
+			}
 		}
 		if !allowed {
 			secs := int(math.Ceil(retryAfter.Seconds()))

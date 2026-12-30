@@ -18,13 +18,13 @@ import (
 )
 
 type mockSiteService struct {
-	mu         sync.Mutex
-	sites      map[string]domain.Site
-	streams    map[string]domain.Stream
-	putErr     error
-	deleteErr  error
-	applyErr   error
-	review     domain.ResourceReview
+	mu        sync.Mutex
+	sites     map[string]domain.Site
+	streams   map[string]domain.Stream
+	putErr    error
+	deleteErr error
+	applyErr  error
+	review    domain.ResourceReview
 }
 
 func newMockSiteService() *mockSiteService {
@@ -361,6 +361,13 @@ func TestRateLimiting(t *testing.T) {
 	if res := doReq(t, srv2, http.MethodGet, "/v1/sites", "read-tok", ""); res.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on key req 2, got %d", res.Code)
 	}
+
+	srv3, _, _ := newTestHTTPServer(t, RateLimitConfig{})
+	for i := range 5 {
+		if res := doReq(t, srv3, http.MethodGet, "/healthz", "", ""); res.Code != http.StatusOK {
+			t.Fatalf("zero limits should disable limiting, req %d got %d", i+1, res.Code)
+		}
+	}
 }
 
 func TestServerGoroutineAndMemoryLeak(t *testing.T) {
@@ -526,8 +533,24 @@ func TestPathPrefixAndHTMXUI(t *testing.T) {
 	if idx.Code != http.StatusOK || !strings.Contains(idx.Body.String(), "/kekkai/ui/assets/htmx.min.js") {
 		t.Fatalf("GET /kekkai/ui/ unexpected: %d", idx.Code)
 	}
+	sites.mu.Lock()
+	sites.sites["app1"] = domain.Site{
+		ID:        "app1",
+		Host:      "old.example.com",
+		Protocol:  domain.ProtocolHTTP,
+		Upstreams: []string{"10.0.0.10:8080"},
+		TLS:       domain.TLSOff,
+		RateLimit: &domain.RateLimitConfig{Zones: []domain.RateLimitZone{{Name: "keep", Mode: domain.KeyModePerIP, RequestsPerSecond: 5, Burst: 5}}},
+	}
+	sites.mu.Unlock()
 	if res := doUI(http.MethodPost, "/kekkai/ui/sites", "id=app1&host=app1.example.com&protocol=http&upstreams=10.0.0.10:8080&tls=auto"); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "app1.example.com") {
 		t.Fatalf("POST site failed: %d %s", res.Code, res.Body.String())
+	}
+	sites.mu.Lock()
+	saved := sites.sites["app1"]
+	sites.mu.Unlock()
+	if saved.RateLimit == nil || len(saved.RateLimit.Zones) != 1 || saved.RateLimit.Zones[0].Name != "keep" {
+		t.Fatalf("UI save dropped advanced site config: %+v", saved)
 	}
 	if res := doUI(http.MethodPost, "/kekkai/ui/streams", "id=pg&protocol=tcp&listen_port=15432&upstreams=10.0.0.20:5432"); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "15432") {
 		t.Fatalf("POST stream failed: %d %s", res.Code, res.Body.String())

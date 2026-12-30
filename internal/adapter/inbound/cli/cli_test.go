@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/sekai-labs/kekkai/internal/adapter/outbound/config"
+	"github.com/sekai-labs/kekkai/internal/adapter/outbound/cookie"
 )
 
 func writeTempConfig(t *testing.T, dataDir string) string {
@@ -55,6 +56,32 @@ func TestKeyCreateListRevoke(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "revoked") {
 		t.Fatalf("expected revoked status in list output: %s", out.String())
+	}
+}
+
+func TestCookieIssue(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "kekkai.yaml")
+	content := "listen: \"127.0.0.1:9443\"\ndata_dir: \"" + dir + "/data\"\n" +
+		"cookie:\n  secret: \"test-cookie-secret-32-bytes-minimum\"\n  cookie_name: \"mygate\"\n  ttl: \"1h\"\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := runWithIO([]string{"cookie", "issue", "-config", cfgPath, "-subject", "alice", "-ip", "127.0.0.1"}, &out, &errBuf); err != nil {
+		t.Fatalf("cookie issue: %v", err)
+	}
+	line := strings.TrimSpace(out.String())
+	name, token, ok := strings.Cut(line, "=")
+	if !ok || name != "mygate" || token == "" {
+		t.Fatalf("unexpected cookie issue output: %q", out.String())
+	}
+	subject, valid := cookie.NewVerifier([]byte("test-cookie-secret-32-bytes-minimum")).Verify(token, "127.0.0.1", true)
+	if !valid || subject != "alice" {
+		t.Fatalf("issued cookie failed verification: subject=%q valid=%v", subject, valid)
+	}
+	if err := runWithIO([]string{"cookie", "issue", "-config", cfgPath}, &out, &errBuf); err == nil {
+		t.Fatal("expected error without -subject")
 	}
 }
 

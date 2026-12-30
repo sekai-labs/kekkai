@@ -84,6 +84,7 @@ func (s *SiteService) PutSite(ctx context.Context, actor string, site domain.Sit
 	if site.ID == "" {
 		return "", fmt.Errorf("%w: site id must not be empty", domain.ErrBadRequest)
 	}
+	site = normalizeSite(site)
 	if site.Source == "" {
 		site.Source = domain.SourceAPI
 	}
@@ -192,6 +193,7 @@ func (s *SiteService) ApplySites(ctx context.Context, actor string, sites []doma
 			if _, dup := next.Sites[site.ID]; dup {
 				return "", fmt.Errorf("%w: duplicate site id %q", domain.ErrBadRequest, site.ID)
 			}
+			site = normalizeSite(site)
 			if site.Source == "" {
 				site.Source = domain.SourceAPI
 			}
@@ -225,6 +227,11 @@ func (s *SiteService) ReconcileDiscovered(ctx context.Context, source domain.Sit
 		}
 	}
 
+	hostOwners := make(map[string]string, len(next.Sites))
+	for id, site := range next.Sites {
+		hostOwners[strings.ToLower(site.Host)] = id
+	}
+	actor := "discovery:" + string(source)
 	for _, ds := range discovered {
 		if ds.ID == "" {
 			return "", fmt.Errorf("%w: discovered site id must not be empty", domain.ErrBadRequest)
@@ -232,9 +239,29 @@ func (s *SiteService) ReconcileDiscovered(ctx context.Context, source domain.Sit
 		if existing, exists := next.Sites[ds.ID]; exists && existing.EffectiveSource() != source {
 			continue
 		}
-		copySite := ds.Clone()
+		copySite := normalizeSite(ds.Clone())
 		copySite.Source = source
+		if err := s.policy.ValidateSite(copySite); err != nil {
+			s.logAudit(actor, "discovery.skip", copySite.ID, "", "denied", err.Error())
+			continue
+		}
+		if old, exists := next.Sites[copySite.ID]; exists {
+			oldHost := strings.ToLower(old.Host)
+			if owner, ok := hostOwners[oldHost]; ok && owner == copySite.ID {
+				delete(hostOwners, oldHost)
+			}
+		}
+		hostKey := strings.ToLower(copySite.Host)
+		if owner, exists := hostOwners[hostKey]; exists && owner != copySite.ID {
+			s.logAudit(actor, "discovery.skip", copySite.ID, "", "denied", fmt.Sprintf("duplicate host %q already used by site %q", copySite.Host, owner))
+			continue
+		}
+		if _, exists := next.Sites[copySite.ID]; !exists && s.maxSites > 0 && len(next.Sites) >= s.maxSites {
+			s.logAudit(actor, "discovery.skip", copySite.ID, "", "denied", fmt.Sprintf("site limit exceeded: %d", s.maxSites))
+			continue
+		}
 		next.Sites[copySite.ID] = copySite
+		hostOwners[hostKey] = copySite.ID
 	}
 
 	if statesEqual(prev, next) {
@@ -282,6 +309,13 @@ func (s *SiteService) ReviewResources() domain.ResourceReview {
 		MaxKeys:       maxKeys,
 		AdaptiveScale: 1.0,
 	}
+}
+
+func normalizeSite(site domain.Site) domain.Site {
+	if site.Protocol == "" {
+		site.Protocol = domain.ProtocolHTTP
+	}
+	return site
 }
 
 func (s *SiteService) applyLocked(actor, action, siteID string, prev, next domain.State) (string, error) {

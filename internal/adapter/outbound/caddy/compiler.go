@@ -21,6 +21,7 @@ type Options struct {
 	HTTPSPort     int
 	EnableMetrics bool
 	RuntimeID     string
+	CookieName    string
 	ACME          ACMEOptions
 }
 
@@ -117,8 +118,9 @@ type cloudflareDNSProvider struct {
 }
 
 type httpApp struct {
-	Metrics *httpMetrics           `json:"metrics,omitempty"`
-	Servers map[string]*httpServer `json:"servers"`
+	HTTPPort int                    `json:"http_port,omitempty"`
+	Metrics  *httpMetrics           `json:"metrics,omitempty"`
+	Servers  map[string]*httpServer `json:"servers"`
 }
 
 type httpMetrics struct {
@@ -173,15 +175,15 @@ type circuitBreakerHandler struct {
 }
 
 type reverseProxyCfg struct {
-	Handler   string             `json:"handler"`
-	Upstreams []upstreamCfg      `json:"upstreams"`
-	Transport *httpTransportCfg  `json:"transport,omitempty"`
+	Handler   string            `json:"handler"`
+	Upstreams []upstreamCfg     `json:"upstreams"`
+	Transport *httpTransportCfg `json:"transport,omitempty"`
 }
 
 type httpTransportCfg struct {
-	Protocol string         `json:"protocol"`
-	Versions []string       `json:"versions,omitempty"`
-	TLS      *emptyTLSObj   `json:"tls,omitempty"`
+	Protocol string       `json:"protocol"`
+	Versions []string     `json:"versions,omitempty"`
+	TLS      *emptyTLSObj `json:"tls,omitempty"`
 }
 
 type emptyTLSObj struct{}
@@ -198,11 +200,15 @@ func (c *Compiler) Compile(st domain.State) ([]byte, string, error) {
 		var handles []any
 
 		if site.CookieGate != nil && site.CookieGate.Enabled {
+			cookieName := site.CookieGate.CookieName
+			if cookieName == "" {
+				cookieName = c.opts.CookieName
+			}
 			handles = append(handles, cookieGateHandler{
 				Handler:      "kekkai_cookie_gate",
 				SiteID:       site.ID,
 				RuntimeID:    c.opts.RuntimeID,
-				CookieName:   site.CookieGate.CookieName,
+				CookieName:   cookieName,
 				Paths:        site.CookieGate.Paths,
 				ExcludePaths: site.CookieGate.ExcludePaths,
 				BindIP:       site.CookieGate.BindIP,
@@ -337,10 +343,17 @@ func (c *Compiler) Compile(st domain.State) ([]byte, string, error) {
 				}
 				l4Servers[srvKey] = srv
 			}
+			dialAddrs := stream.Upstreams
+			if stream.Protocol == domain.StreamUDP {
+				dialAddrs = make([]string, len(stream.Upstreams))
+				for i, upstream := range stream.Upstreams {
+					dialAddrs[i] = "udp/" + upstream
+				}
+			}
 			route := layer4Route{
 				Handle: []layer4Handle{{
 					Handler:   "proxy",
-					Upstreams: []layer4Upstream{{Dial: stream.Upstreams}},
+					Upstreams: []layer4Upstream{{Dial: dialAddrs}},
 				}},
 			}
 			if stream.Protocol == domain.StreamTLSPassthrough && len(stream.SNI) > 0 {
@@ -357,8 +370,9 @@ func (c *Compiler) Compile(st domain.State) ([]byte, string, error) {
 		Admin: &adminConfig{Disabled: true},
 		Apps: &appsConfig{
 			HTTP: &httpApp{
-				Metrics: httpMet,
-				Servers: servers,
+				HTTPPort: c.opts.HTTPPort,
+				Metrics:  httpMet,
+				Servers:  servers,
 			},
 			TLS:    tlsCfg,
 			Layer4: l4App,

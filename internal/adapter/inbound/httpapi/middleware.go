@@ -39,19 +39,20 @@ type bucketEntry struct {
 }
 
 type bucketPool struct {
-	mu      sync.Mutex
-	rps     rate.Limit
-	burst   int
-	entries map[string]*bucketEntry
-	now     func() time.Time
+	mu       sync.Mutex
+	rps      rate.Limit
+	burst    int
+	disabled bool
+	entries  map[string]*bucketEntry
+	now      func() time.Time
 }
 
 func newBucketPool(rps float64, burst int) *bucketPool {
-	if rps <= 0 {
-		rps = 10
-	}
-	if burst <= 0 {
-		burst = 20
+	if rps <= 0 || burst <= 0 {
+		return &bucketPool{
+			disabled: true,
+			now:      time.Now,
+		}
 	}
 	return &bucketPool{
 		rps:     rate.Limit(rps),
@@ -62,6 +63,9 @@ func newBucketPool(rps float64, burst int) *bucketPool {
 }
 
 func (p *bucketPool) allow(key string) bool {
+	if p.disabled {
+		return true
+	}
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()

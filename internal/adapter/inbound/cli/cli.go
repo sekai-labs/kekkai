@@ -20,8 +20,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	goredis "github.com/redis/go-redis/v9"
 	prom "github.com/prometheus/client_golang/prometheus"
+	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/sekai-labs/kekkai/internal/adapter/inbound/discovery/docker"
 	"github.com/sekai-labs/kekkai/internal/adapter/inbound/httpapi"
@@ -47,6 +47,9 @@ func Run(args []string) error {
 func runWithIO(args []string, stdout, stderr io.Writer) error {
 	if len(args) > 0 && args[0] == "key" {
 		return runKeyCmd(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "cookie" {
+		return runCookieCmd(args[1:], stdout, stderr)
 	}
 
 	serveArgs := args
@@ -202,6 +205,48 @@ func runKeyCmd(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
+func runCookieCmd(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: kekkai cookie issue [-config path] -subject <subject> [-ip <client-ip>] [-ttl 24h]")
+	}
+	if args[0] != "issue" {
+		return fmt.Errorf("unknown cookie subcommand %q (expected issue)", args[0])
+	}
+	fs := flag.NewFlagSet("cookie issue", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to kekkai config file")
+	subject := fs.String("subject", "", "cookie subject")
+	clientIP := fs.String("ip", "", "client IP encoded in the cookie (needed when bind_ip is enabled)")
+	ttl := fs.Duration("ttl", 0, "cookie TTL (defaults to cookie.ttl from config)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *subject == "" {
+		return errors.New("-subject is required")
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if cfg.Cookie.Secret == "" {
+		return errors.New("cookie.secret must be configured to issue cookies")
+	}
+	d := *ttl
+	if d == 0 {
+		parsed, err := time.ParseDuration(cfg.Cookie.TTL)
+		if err != nil {
+			return fmt.Errorf("parse cookie.ttl: %w", err)
+		}
+		d = parsed
+	}
+	token, err := cookie.NewVerifier([]byte(cfg.Cookie.Secret)).Issue(*subject, *clientIP, d)
+	if err != nil {
+		return fmt.Errorf("issue cookie: %w", err)
+	}
+	fmt.Fprintf(stdout, "%s=%s\n", cfg.Cookie.CookieName, token)
+	return nil
+}
+
 func runServe(cfgPath string, ov serveOverrides, stdout io.Writer) error {
 	logger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -277,6 +322,9 @@ func runServe(cfgPath string, ov serveOverrides, stdout io.Writer) error {
 	if cfg.Health.EWMAAlpha > 0 {
 		healthCfg.EWMAAlpha = cfg.Health.EWMAAlpha
 	}
+	if cfg.Health.MemoryLimitBytes > 0 {
+		healthCfg.MemoryLimitBytes = cfg.Health.MemoryLimitBytes
+	}
 	sampler := syshealth.NewSampler(healthCfg)
 	if cfg.Health.Enabled {
 		sampler.Start(context.Background())
@@ -305,6 +353,7 @@ func runServe(cfgPath string, ov serveOverrides, stdout io.Writer) error {
 		HTTPPort:      cfg.HTTPPort,
 		HTTPSPort:     cfg.HTTPSPort,
 		EnableMetrics: cfg.Metrics.Enabled && cfg.Metrics.CaddyMetrics,
+		CookieName:    cfg.Cookie.CookieName,
 		ACME: caddy.ACMEOptions{
 			Provider:            cfg.ACME.Provider,
 			Email:               cfg.ACME.Email,
@@ -366,6 +415,7 @@ func runServe(cfgPath string, ov serveOverrides, stdout io.Writer) error {
 			SocketPath:  cfg.Discovery.Docker.Socket,
 			Debounce:    debounce,
 			LabelPrefix: cfg.Discovery.Docker.LabelPrefix,
+			DefaultTLS:  cfg.Discovery.Docker.DefaultTLS,
 			Logger:      logger,
 		})
 		discSvc, err := service.NewDiscoveryService(service.DiscoveryServiceConfig{

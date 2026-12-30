@@ -34,4 +34,4 @@ Report security issues privately to the maintainers with:
 
 ## Resolved Upstream Advisories
 
-- `GO-2026-6810`, `GO-2026-6811`, `GO-2026-6812`, `GO-2026-6813` (`github.com/go-jose/go-jose/v3@v3.0.5`): resolved by upgrading `github.com/smallstep/certificates` to `v0.31.0` and `go.step.sm/crypto` to `v0.96.1`, which removed `github.com/go-jose/go-jose/v3` in favor of `github.com/go-jose/go-jose/v4@v4.1.9`. `govulncheck ./...` reports 0 vulnerabilities affecting kekkai.
+- `GO-2026-6810`, `GO-2026-6811`, `GO-2026-6812`, `GO-2026-6813` (`github.com/go-jose/go-jose/v3@v3.0.5`): mitigated by upgrading `github.com/smallstep/certificates` to `v0.31.0` and `go.step.sm/crypto` to `v0.96.1`. `github.com/go-jose/go-jose/v3@v3.0.5` is still present in the module graph as an indirect dependency of `github.com/caddyserver/caddy/v2` and `github.com/mholt/caddy-l4`; `govulncheck ./...` reports 0 vulnerabilities affecting symbols called by kekkai.

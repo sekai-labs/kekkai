@@ -10,12 +10,12 @@ import (
 )
 
 type containerSummary struct {
-	ID              string          `json:"Id"`
-	Names           []string        `json:"Names"`
-	State           string          `json:"State"`
+	ID              string            `json:"Id"`
+	Names           []string          `json:"Names"`
+	State           string            `json:"State"`
 	Labels          map[string]string `json:"Labels"`
-	Ports           []containerPort `json:"Ports"`
-	NetworkSettings networkSettings `json:"NetworkSettings"`
+	Ports           []containerPort   `json:"Ports"`
+	NetworkSettings networkSettings   `json:"NetworkSettings"`
 }
 
 type containerPort struct {
@@ -33,7 +33,7 @@ type networkEndpoint struct {
 	IPAddress string `json:"IPAddress"`
 }
 
-func mapContainerToSite(c containerSummary, prefix, defaultNetwork string) (domain.Site, bool) {
+func mapContainerToSite(c containerSummary, prefix, defaultNetwork, defaultTLS string) (domain.Site, bool) {
 	if len(c.Labels) == 0 {
 		return domain.Site{}, false
 	}
@@ -58,11 +58,18 @@ func mapContainerToSite(c containerSummary, prefix, defaultNetwork string) (doma
 		return domain.Site{}, false
 	}
 
+	tlsRaw := strings.ToLower(strings.TrimSpace(c.Labels[prefix+"tls"]))
+	if tlsRaw == "" {
+		tlsRaw = strings.ToLower(strings.TrimSpace(defaultTLS))
+		if tlsRaw == "" {
+			tlsRaw = "auto"
+		}
+	}
 	tlsMode := domain.TLSAuto
-	switch strings.ToLower(strings.TrimSpace(c.Labels[prefix+"tls"])) {
+	switch tlsRaw {
 	case "off", "false", "disabled":
 		tlsMode = domain.TLSOff
-	case "", "auto", "true", "enabled":
+	case "auto", "true", "enabled":
 		tlsMode = domain.TLSAuto
 	}
 

@@ -28,6 +28,7 @@ type Config struct {
 	Debounce         time.Duration
 	LabelPrefix      string
 	Network          string
+	DefaultTLS       string
 	ReconnectBackoff time.Duration
 	Logger           *slog.Logger
 	HTTPClient       *http.Client
@@ -113,7 +114,7 @@ func (p *Provider) List(ctx context.Context) ([]domain.Site, error) {
 
 	sites := make([]domain.Site, 0, len(containers))
 	for _, c := range containers {
-		if site, ok := mapContainerToSite(c, p.cfg.LabelPrefix, p.cfg.Network); ok {
+		if site, ok := mapContainerToSite(c, p.cfg.LabelPrefix, p.cfg.Network, p.cfg.DefaultTLS); ok {
 			sites = append(sites, site)
 		}
 	}

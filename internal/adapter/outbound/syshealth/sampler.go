@@ -17,11 +17,12 @@ import (
 )
 
 type Config struct {
-	SampleInterval time.Duration
-	EWMAAlpha      float64
-	CgroupV2Dir    string
-	CgroupV1Dir    string
-	ProcDir        string
+	SampleInterval   time.Duration
+	EWMAAlpha        float64
+	MemoryLimitBytes uint64
+	CgroupV2Dir      string
+	CgroupV1Dir      string
+	ProcDir          string
 }
 
 func DefaultConfig() Config {
@@ -35,12 +36,12 @@ func DefaultConfig() Config {
 }
 
 type cpuSample struct {
-	at        time.Time
-	usage     uint64
-	total     uint64
-	idle      uint64
-	source    string
-	valid     bool
+	at     time.Time
+	usage  uint64
+	total  uint64
+	idle   uint64
+	source string
+	valid  bool
 }
 
 type Sampler struct {
@@ -298,6 +299,12 @@ func (s *Sampler) Review(activeSites, maxSites, activeKeys, maxKeys int, adaptiv
 }
 
 func (s *Sampler) readMemory() (float64, uint64, string) {
+	if s.cfg.MemoryLimitBytes > 0 {
+		if used, ok := s.readMemoryUsage(); ok {
+			limit := s.cfg.MemoryLimitBytes
+			return clamp01(float64(used) / float64(limit)), limit, "config"
+		}
+	}
 	if ratio, limit, ok := s.readCgroupV2Memory(); ok {
 		return ratio, limit, "cgroup_v2"
 	}
@@ -308,6 +315,59 @@ func (s *Sampler) readMemory() (float64, uint64, string) {
 		return ratio, limit, "proc_meminfo"
 	}
 	return 0, 0, "unavailable"
+}
+
+func (s *Sampler) readMemoryUsage() (uint64, bool) {
+	if curStr, err := readTrimmed(filepath.Join(s.cfg.CgroupV2Dir, "memory.current")); err == nil {
+		if cur, err := strconv.ParseUint(curStr, 10, 64); err == nil {
+			if inactive, ok := readKeyedUint64(filepath.Join(s.cfg.CgroupV2Dir, "memory.stat"), "inactive_file"); ok && cur > inactive {
+				cur -= inactive
+			}
+			return cur, true
+		}
+	}
+	if useStr, err := readTrimmed(filepath.Join(s.cfg.CgroupV1Dir, "memory", "memory.usage_in_bytes")); err == nil {
+		if usage, err := strconv.ParseUint(useStr, 10, 64); err == nil {
+			return usage, true
+		}
+	}
+	f, err := os.Open(filepath.Join(s.cfg.ProcDir, "meminfo"))
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+
+	var memTotalKB, memAvailKB uint64
+	var hasTotal, hasAvail bool
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				memTotalKB = v
+				hasTotal = true
+			}
+		case "MemAvailable:":
+			if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				memAvailKB = v
+				hasAvail = true
+			}
+		}
+		if hasTotal && hasAvail {
+			break
+		}
+	}
+	if !hasTotal || memTotalKB == 0 {
+		return 0, false
+	}
+	if !hasAvail || memAvailKB > memTotalKB {
+		return 0, true
+	}
+	return (memTotalKB - memAvailKB) * 1024, true
 }
 
 func (s *Sampler) readCgroupV2Memory() (float64, uint64, bool) {

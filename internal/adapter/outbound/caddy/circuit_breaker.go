@@ -137,7 +137,7 @@ func (m CircuitBreaker) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 			continue
 		}
 		allowed, err := rt.Traffic.CircuitAllow(r.Context(), key, pz.zone.HalfOpenProbes)
-		if err == nil && !allowed {
+		if err != nil || !allowed {
 			if rt.Metrics != nil {
 				rt.Metrics.RecordTrafficDecision("circuit_breaker", "reject")
 			}

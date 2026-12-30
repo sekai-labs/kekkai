@@ -42,34 +42,34 @@ func TestListContainersAndLabelMapping(t *testing.T) {
 			Names: []string{"/web-app"},
 			State: "running",
 			Labels: map[string]string{
-				"kekkai.enable":                         "true",
-				"kekkai.host":                           "app.example.com",
-				"kekkai.port":                           "8080",
-				"kekkai.tls":                            "off",
-				"kekkai.network":                        "frontend",
-				"kekkai.cookie_gate.enabled":            "true",
-				"kekkai.cookie_gate.cookie_name":        "kg_tok",
-				"kekkai.cookie_gate.paths":              "/admin,/api",
-				"kekkai.cookie_gate.exclude_paths":      "/api/health",
-				"kekkai.cookie_gate.bind_ip":            "true",
-				"kekkai.cookie_gate.reject_status":      "403",
-				"kekkai.rate_limit.mode":                "per_ip",
-				"kekkai.rate_limit.rps":                 "25.5",
-				"kekkai.rate_limit.burst":               "50",
-				"kekkai.rate_limit.paths":               "/api/*",
-				"kekkai.rate_limit.methods":             "GET,POST",
-				"kekkai.rate_limit.use_forwarded_ip":    "true",
-				"kekkai.rate_limit.adaptive.enabled":    "true",
-				"kekkai.rate_limit.adaptive.min_scale":  "0.25",
-				"kekkai.rate_limit.adaptive.cpu_start":  "0.7",
-				"kekkai.rate_limit.adaptive.cpu_max":    "0.95",
-				"kekkai.circuit_breaker.key_by":         "global",
-				"kekkai.circuit_breaker.status_codes":   "500,502,503",
-				"kekkai.circuit_breaker.error_threshold": "5",
-				"kekkai.circuit_breaker.window":         "30s",
-				"kekkai.circuit_breaker.block_duration": "60s",
+				"kekkai.enable":                           "true",
+				"kekkai.host":                             "app.example.com",
+				"kekkai.port":                             "8080",
+				"kekkai.tls":                              "off",
+				"kekkai.network":                          "frontend",
+				"kekkai.cookie_gate.enabled":              "true",
+				"kekkai.cookie_gate.cookie_name":          "kg_tok",
+				"kekkai.cookie_gate.paths":                "/admin,/api",
+				"kekkai.cookie_gate.exclude_paths":        "/api/health",
+				"kekkai.cookie_gate.bind_ip":              "true",
+				"kekkai.cookie_gate.reject_status":        "403",
+				"kekkai.rate_limit.mode":                  "per_ip",
+				"kekkai.rate_limit.rps":                   "25.5",
+				"kekkai.rate_limit.burst":                 "50",
+				"kekkai.rate_limit.paths":                 "/api/*",
+				"kekkai.rate_limit.methods":               "GET,POST",
+				"kekkai.rate_limit.use_forwarded_ip":      "true",
+				"kekkai.rate_limit.adaptive.enabled":      "true",
+				"kekkai.rate_limit.adaptive.min_scale":    "0.25",
+				"kekkai.rate_limit.adaptive.cpu_start":    "0.7",
+				"kekkai.rate_limit.adaptive.cpu_max":      "0.95",
+				"kekkai.circuit_breaker.key_by":           "global",
+				"kekkai.circuit_breaker.status_codes":     "500,502,503",
+				"kekkai.circuit_breaker.error_threshold":  "5",
+				"kekkai.circuit_breaker.window":           "30s",
+				"kekkai.circuit_breaker.block_duration":   "60s",
 				"kekkai.circuit_breaker.half_open_probes": "2",
-				"kekkai.circuit_breaker.block_status":   "503",
+				"kekkai.circuit_breaker.block_status":     "503",
 			},
 			NetworkSettings: networkSettings{
 				Networks: map[string]networkEndpoint{
@@ -138,6 +138,32 @@ func TestListContainersAndLabelMapping(t *testing.T) {
 	cb := s.CircuitBreaker.Zones[0]
 	if cb.KeyBy != domain.KeyModeGlobal || cb.ErrorThreshold != 5 || len(cb.StatusCodes) != 3 || cb.BlockStatus != 503 {
 		t.Fatalf("unexpected circuit_breaker zone: %+v", cb)
+	}
+}
+
+func TestMapContainerDefaultTLS(t *testing.T) {
+	c := containerSummary{
+		ID:    "abc",
+		Names: []string{"/app"},
+		Labels: map[string]string{
+			"kekkai.enable": "true",
+			"kekkai.host":   "app.example.com",
+			"kekkai.port":   "80",
+		},
+		NetworkSettings: networkSettings{Networks: map[string]networkEndpoint{"bridge": {IPAddress: "172.17.0.2"}}},
+	}
+	site, ok := mapContainerToSite(c, "kekkai.", "", "off")
+	if !ok || site.TLS != domain.TLSOff {
+		t.Fatalf("expected default_tls=off to map to TLS off, got ok=%v site=%+v", ok, site)
+	}
+	site, ok = mapContainerToSite(c, "kekkai.", "", "auto")
+	if !ok || site.TLS != domain.TLSAuto {
+		t.Fatalf("expected default_tls=auto to map to TLS auto, got ok=%v site=%+v", ok, site)
+	}
+	c.Labels["kekkai.tls"] = "off"
+	site, ok = mapContainerToSite(c, "kekkai.", "", "auto")
+	if !ok || site.TLS != domain.TLSOff {
+		t.Fatalf("explicit label should override default_tls, got ok=%v site=%+v", ok, site)
 	}
 }
 
@@ -275,16 +301,16 @@ func BenchmarkMapContainerToSite(b *testing.B) {
 		ID:    "abcdef1234567890",
 		Names: []string{"/web-app"},
 		Labels: map[string]string{
-			"kekkai.enable":                        "true",
-			"kekkai.host":                          "app.example.com",
-			"kekkai.port":                          "8080",
-			"kekkai.cookie_gate.enabled":           "true",
-			"kekkai.cookie_gate.cookie_name":       "kg_tok",
-			"kekkai.rate_limit.mode":               "per_ip",
-			"kekkai.rate_limit.rps":                "25",
-			"kekkai.rate_limit.burst":              "50",
-			"kekkai.circuit_breaker.key_by":        "global",
-			"kekkai.circuit_breaker.status_codes":  "500,502,503",
+			"kekkai.enable":                          "true",
+			"kekkai.host":                            "app.example.com",
+			"kekkai.port":                            "8080",
+			"kekkai.cookie_gate.enabled":             "true",
+			"kekkai.cookie_gate.cookie_name":         "kg_tok",
+			"kekkai.rate_limit.mode":                 "per_ip",
+			"kekkai.rate_limit.rps":                  "25",
+			"kekkai.rate_limit.burst":                "50",
+			"kekkai.circuit_breaker.key_by":          "global",
+			"kekkai.circuit_breaker.status_codes":    "500,502,503",
 			"kekkai.circuit_breaker.error_threshold": "5",
 		},
 		NetworkSettings: networkSettings{
@@ -297,7 +323,7 @@ func BenchmarkMapContainerToSite(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, ok := mapContainerToSite(c, defaultLabelPrefix, ""); !ok {
+		if _, ok := mapContainerToSite(c, defaultLabelPrefix, "", "off"); !ok {
 			b.Fatal("expected site")
 		}
 	}

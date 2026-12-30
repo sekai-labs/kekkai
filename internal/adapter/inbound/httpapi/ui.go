@@ -747,13 +747,16 @@ func (s *Server) handleUISaveSite(w http.ResponseWriter, r *http.Request) {
 		s.renderSitesWithMsg(w, rec, true, "Invalid form submission.")
 		return
 	}
-	site := domain.Site{
-		ID:        strings.TrimSpace(r.FormValue("id")),
-		Host:      strings.TrimSpace(r.FormValue("host")),
-		Protocol:  domain.SiteProtocol(strings.TrimSpace(r.FormValue("protocol"))),
-		Upstreams: splitCSV(r.FormValue("upstreams")),
-		TLS:       domain.TLSMode(strings.TrimSpace(r.FormValue("tls"))),
+	id := strings.TrimSpace(r.FormValue("id"))
+	site := domain.Site{ID: id}
+	if existing, err := s.sites.GetSite(id); err == nil {
+		site = existing
 	}
+	site.ID = id
+	site.Host = strings.TrimSpace(r.FormValue("host"))
+	site.Protocol = domain.SiteProtocol(strings.TrimSpace(r.FormValue("protocol")))
+	site.Upstreams = splitCSV(r.FormValue("upstreams"))
+	site.TLS = domain.TLSMode(strings.TrimSpace(r.FormValue("tls")))
 	hash, err := s.sites.PutSite(r.Context(), rec.Name, site)
 	if err != nil {
 		s.renderSitesWithMsg(w, rec, true, err.Error())

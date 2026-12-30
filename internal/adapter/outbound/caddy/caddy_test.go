@@ -1,7 +1,9 @@
 package caddy
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,8 +38,8 @@ type stubMetrics struct {
 }
 
 func (m *stubMetrics) RecordRequest(method, route string, status int, d time.Duration) {}
-func (m *stubMetrics) RecordReload(result string)                                     {}
-func (m *stubMetrics) SetSitesActive(n int)                                           {}
+func (m *stubMetrics) RecordReload(result string)                                      {}
+func (m *stubMetrics) SetSitesActive(n int)                                            {}
 func (m *stubMetrics) RecordRateLimitRejection(scope string) {
 	m.rejected = append(m.rejected, scope)
 }
@@ -232,6 +234,73 @@ func TestCaddyModulesMiddlewareChain(t *testing.T) {
 	}
 }
 
+type errTrafficStore struct{}
+
+func (errTrafficStore) Allow(context.Context, string, float64, int) (bool, int, time.Duration, error) {
+	return false, 0, time.Second, errors.New("backend unavailable")
+}
+func (errTrafficStore) CircuitAllow(context.Context, string, int) (bool, error) {
+	return false, errors.New("backend unavailable")
+}
+func (errTrafficStore) CircuitRecord(context.Context, string, bool, int, time.Duration, time.Duration) error {
+	return nil
+}
+func (errTrafficStore) ActiveKeys() int { return 0 }
+func (errTrafficStore) MaxKeys() int    { return 0 }
+func (errTrafficStore) Close() error    { return nil }
+
+func TestTrafficFailClosedOnStoreError(t *testing.T) {
+	const rtID = "test-fail-closed"
+	RegisterRuntime(rtID, &Runtime{Traffic: errTrafficStore{}, Cookies: stubCookies{}})
+	defer UnregisterRuntime(rtID)
+
+	rl := RateLimit{
+		SiteID:    "s1",
+		RuntimeID: rtID,
+		Zones: []domain.RateLimitZone{{
+			Name:              "z1",
+			Mode:              domain.KeyModePerIP,
+			RequestsPerSecond: 10,
+			Burst:             5,
+		}},
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.RemoteAddr = "198.51.100.10:1234"
+	rec := httptest.NewRecorder()
+	leaf := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	if err := rl.ServeHTTP(rec, req, leaf); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on traffic store error, got %d", rec.Code)
+	}
+
+	cb := CircuitBreaker{
+		SiteID:    "s1",
+		RuntimeID: rtID,
+		Zones: []domain.CircuitBreakerZone{{
+			Name:           "cb1",
+			KeyBy:          domain.KeyModeGlobal,
+			StatusCodes:    []int{500},
+			ErrorThreshold: 2,
+			Window:         "5s",
+			BlockDuration:  "1s",
+			BlockStatus:    http.StatusServiceUnavailable,
+		}},
+	}
+	_ = cb.Provision(caddyv2.Context{})
+	rec2 := httptest.NewRecorder()
+	if err := cb.ServeHTTP(rec2, req, leaf); err != nil {
+		t.Fatal(err)
+	}
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on traffic store error, got %d", rec2.Code)
+	}
+}
+
 func TestCompilerUnsupportedTLS(t *testing.T) {
 	st := domain.NewEmptyState()
 	st.Sites["bad"] = domain.Site{ID: "bad", Host: "a.com", Upstreams: []string{"127.0.0.1:80"}, TLS: "bogus"}
@@ -316,10 +385,33 @@ func TestCompilerGRPCAndLayer4(t *testing.T) {
 		`"layer4"`,
 		`"srv_l4_tcp_15432"`,
 		`"udp/:15353"`,
+		`"udp/10.0.0.21:5353"`,
 		`"sni"`,
 		`"app.example.com"`,
 		`"handler": "proxy"`,
 	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %s in compiled JSON:\n%s", want, s)
+		}
+	}
+}
+
+func TestCompilerPortsAndDefaultCookie(t *testing.T) {
+	st := domain.NewEmptyState()
+	st.Sites["s1"] = domain.Site{
+		ID:         "s1",
+		Host:       "app.example.com",
+		Upstreams:  []string{"127.0.0.1:8080"},
+		TLS:        domain.TLSAuto,
+		CookieGate: &domain.CookieGateConfig{Enabled: true},
+	}
+	c := NewCompiler(Options{HTTPPort: 2080, HTTPSPort: 2443, CookieName: "mygate"})
+	raw, _, err := c.Compile(st)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{`"http_port": 2080`, `"cookie_name": "mygate"`} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("missing %s in compiled JSON:\n%s", want, s)
 		}

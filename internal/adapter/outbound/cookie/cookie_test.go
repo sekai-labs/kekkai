@@ -35,7 +35,11 @@ func TestCookieSignAndVerify(t *testing.T) {
 		t.Fatal("expected tampered token to fail")
 	}
 
-	now = now.Add(6 * time.Minute)
+	now = now.Add(5 * time.Minute)
+	if _, ok := v.Verify(tok, "192.0.2.10", true); ok {
+		t.Fatal("expected token to be invalid at its expiry timestamp")
+	}
+	now = now.Add(time.Minute)
 	if _, ok := v.Verify(tok, "192.0.2.10", true); ok {
 		t.Fatal("expected expired token to fail")
 	}

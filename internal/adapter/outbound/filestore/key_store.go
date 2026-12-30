@@ -30,10 +30,12 @@ type keyFile struct {
 }
 
 type KeyStore struct {
-	mu   sync.RWMutex
-	path string
-	keys []domain.KeyRecord
-	now  func() time.Time
+	mu      sync.RWMutex
+	path    string
+	keys    []domain.KeyRecord
+	now     func() time.Time
+	modTime time.Time
+	size    int64
 }
 
 func NewKeyStore(path string) (*KeyStore, error) {
@@ -53,18 +55,62 @@ func NewKeyStore(path string) (*KeyStore, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("read key store: %w", err)
 		}
+		ks.recordStatLocked()
 		return ks, nil
+	}
+	if len(data) > 0 {
+		var kf keyFile
+		if err := json.Unmarshal(data, &kf); err != nil {
+			return nil, fmt.Errorf("parse key store: %w", err)
+		}
+		ks.keys = kf.Keys
+	}
+	ks.recordStatLocked()
+	return ks, nil
+}
+
+func (ks *KeyStore) recordStatLocked() {
+	if info, err := os.Stat(ks.path); err == nil {
+		ks.modTime = info.ModTime()
+		ks.size = info.Size()
+		return
+	}
+	ks.modTime = time.Time{}
+	ks.size = 0
+}
+
+// refreshLocked reloads the key file when another process (for example the
+// `kekkai key create/revoke` CLI) has replaced it since the last read.
+func (ks *KeyStore) refreshLocked() {
+	info, err := os.Stat(ks.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && (!ks.modTime.IsZero() || ks.size != 0) {
+			ks.keys = nil
+			ks.modTime = time.Time{}
+			ks.size = 0
+		}
+		return
+	}
+	if info.ModTime().Equal(ks.modTime) && info.Size() == ks.size {
+		return
+	}
+	data, err := os.ReadFile(ks.path)
+	if err != nil {
+		return
 	}
 	if len(data) == 0 {
-		return ks, nil
+		ks.keys = nil
+		ks.modTime = info.ModTime()
+		ks.size = info.Size()
+		return
 	}
-
 	var kf keyFile
 	if err := json.Unmarshal(data, &kf); err != nil {
-		return nil, fmt.Errorf("parse key store: %w", err)
+		return
 	}
 	ks.keys = kf.Keys
-	return ks, nil
+	ks.modTime = info.ModTime()
+	ks.size = info.Size()
 }
 
 func (ks *KeyStore) Create(name string, scopes []domain.Scope, expiresAt *time.Time) (string, domain.KeyRecord, error) {
@@ -110,6 +156,7 @@ func (ks *KeyStore) Create(name string, scopes []domain.Scope, expiresAt *time.T
 
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
+	ks.refreshLocked()
 
 	for _, existing := range ks.keys {
 		if existing.Name == name {
@@ -122,12 +169,14 @@ func (ks *KeyStore) Create(name string, scopes []domain.Scope, expiresAt *time.T
 		return "", domain.KeyRecord{}, err
 	}
 	ks.keys = next
+	ks.recordStatLocked()
 	return rawKey, cloneKeyRecord(rec), nil
 }
 
 func (ks *KeyStore) List() []domain.KeyRecord {
-	ks.mu.RLock()
-	defer ks.mu.RUnlock()
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	ks.refreshLocked()
 
 	out := make([]domain.KeyRecord, len(ks.keys))
 	for i, k := range ks.keys {
@@ -138,8 +187,9 @@ func (ks *KeyStore) List() []domain.KeyRecord {
 }
 
 func (ks *KeyStore) GetByName(name string) (domain.KeyRecord, bool) {
-	ks.mu.RLock()
-	defer ks.mu.RUnlock()
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	ks.refreshLocked()
 
 	for _, k := range ks.keys {
 		if k.Name == name {
@@ -155,8 +205,9 @@ func (ks *KeyStore) GetByHash(hashHex string) (domain.KeyRecord, bool) {
 		return domain.KeyRecord{}, false
 	}
 
-	ks.mu.RLock()
-	defer ks.mu.RUnlock()
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	ks.refreshLocked()
 
 	var matched domain.KeyRecord
 	found := false
@@ -191,6 +242,7 @@ func (ks *KeyStore) Authenticate(rawKey string) (domain.KeyRecord, bool) {
 func (ks *KeyStore) Revoke(name string) error {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
+	ks.refreshLocked()
 
 	next := make([]domain.KeyRecord, len(ks.keys))
 	copy(next, ks.keys)
@@ -214,6 +266,7 @@ func (ks *KeyStore) Revoke(name string) error {
 		return err
 	}
 	ks.keys = next
+	ks.recordStatLocked()
 	return nil
 }
 

@@ -87,7 +87,7 @@ func (v *Verifier) Verify(token, clientIP string, bindIP bool) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	if v.now().Unix() > expUnix {
+	if v.now().Unix() >= expUnix {
 		return "", false
 	}
 

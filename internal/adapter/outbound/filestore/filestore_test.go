@@ -94,6 +94,38 @@ func TestKeyStoreLifecycle(t *testing.T) {
 	}
 }
 
+func TestKeyStoreRefreshesFromDisk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.json")
+	reader, err := NewKeyStore(path)
+	if err != nil {
+		t.Fatalf("NewKeyStore failed: %v", err)
+	}
+	writer, err := NewKeyStore(path)
+	if err != nil {
+		t.Fatalf("NewKeyStore failed: %v", err)
+	}
+
+	raw, _, err := writer.Create("live-key", []domain.Scope{domain.ScopeRead}, nil)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	sum := sha256.Sum256([]byte(raw))
+	hash := hex.EncodeToString(sum[:])
+	if _, ok := reader.GetByHash(hash); !ok {
+		t.Fatal("expected key created by another instance to become visible")
+	}
+	if _, ok := reader.Authenticate(raw); !ok {
+		t.Fatal("expected Authenticate to see new key")
+	}
+
+	if err := writer.Revoke("live-key"); err != nil {
+		t.Fatalf("Revoke failed: %v", err)
+	}
+	if _, ok := reader.Authenticate(raw); ok {
+		t.Fatal("expected revocation by another instance to become visible")
+	}
+}
+
 func TestFileStoreNoLeak(t *testing.T) {
 	dir := t.TempDir()
 	st, err := NewStateStore(filepath.Join(dir, "state.json"))
